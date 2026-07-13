@@ -54,6 +54,7 @@ function registerRoutes(app: express.Express, staticHtml: string | null) {
               updatedAt: 'Tue, 30 Jun 2026 00:00:00 GMT',
             }
           : null,
+      readDesignSystemWorkspaceFile: async () => null,
       readDesignSystemWorkspaceTextFile: async () => null,
       readUserDesignSystemFile: async () => null,
       renderDesignSystemPreview: () => '<!doctype html><title>preview</title>',

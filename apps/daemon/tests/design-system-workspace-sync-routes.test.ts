@@ -119,6 +119,44 @@ describe('design-system draft and published snapshot routes', () => {
     expect(draftDetail.designSystem.body).toBe('# Unpublished later draft\n');
     expect(publishedDetail.designSystem.body).toBe('# Initial draft\n');
 
+    const draftFilesResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/files?view=draft`,
+    );
+    const publishedFilesResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/files?view=published`,
+    );
+    expect(draftFilesResp.status).toBe(200);
+    expect(publishedFilesResp.status).toBe(200);
+    const draftFiles = (await draftFilesResp.json()) as {
+      files: Array<{ path: string; sha256?: string }>;
+    };
+    const publishedFiles = (await publishedFilesResp.json()) as {
+      files: Array<{ path: string; sha256?: string }>;
+    };
+    expect(draftFiles.files).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'DESIGN.md' }),
+    ]));
+    expect(publishedFiles.files).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'DESIGN.md', sha256: expect.stringMatching(/^[a-f0-9]{64}$/) }),
+    ]));
+
+    const draftFileResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/file?view=draft&path=DESIGN.md`,
+    );
+    const publishedFileResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/file?view=published&path=DESIGN.md`,
+    );
+    expect(draftFileResp.status).toBe(200);
+    expect(publishedFileResp.status).toBe(200);
+    const draftFile = (await draftFileResp.json()) as { file: { contentBase64: string } };
+    const publishedFile = (await publishedFileResp.json()) as { file: { contentBase64: string } };
+    expect(Buffer.from(draftFile.file.contentBase64, 'base64').toString('utf8')).toBe(
+      '# Unpublished later draft\n',
+    );
+    expect(Buffer.from(publishedFile.file.contentBase64, 'base64').toString('utf8')).toBe(
+      '# Initial draft\n',
+    );
+
     const statusResp = await fetch(
       `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/status`,
     );
@@ -174,6 +212,9 @@ describe('design-system draft and published snapshot routes', () => {
     expect(restoredDraft.designSystem.body).toBe('# Initial draft\n');
     expect((await fetch(
       `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=published`,
+    )).status).toBe(409);
+    expect((await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/files?view=published`,
     )).status).toBe(409);
   });
 

@@ -839,6 +839,26 @@ export function createDesignSystemServerServices({
     }
   }
 
+  async function readDesignSystemWorkspaceFile(
+    dbHandle: Database.Database,
+    id: string,
+    filePath: string,
+  ) {
+    const context = await resolveUserDesignSystemWorkspaceContext(dbHandle, id);
+    if (!context?.existing) return null;
+    try {
+      return await projects.readProjectFile(
+        paths.PROJECTS_DIR,
+        context.projectId,
+        filePath,
+        context.existing.metadata,
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
   return {
     createUserDesignSystemBackup,
     createUserDesignSystemWorkspaceRevision,
@@ -854,6 +874,7 @@ export function createDesignSystemServerServices({
     readAvailableDesignSystem,
     readAvailableDesignSystemPackageInfo,
     readAvailableDesignSystemStaticFile,
+    readDesignSystemWorkspaceFile,
     readDesignSystemWorkspaceTextFile,
     readUserDesignSystemDraft,
     publishUserDesignSystemWorkspaceProject,

@@ -475,6 +475,7 @@ describe('bootstrap route regressions', () => {
         readAvailableDesignSystem: async (id: string) => id === designSystemId ? designSystemBody : null,
         readAvailableDesignSystemPackageInfo: async () => null,
         readAvailableDesignSystemStaticFile: async () => null,
+        readDesignSystemWorkspaceFile: async () => null,
         readDesignSystemWorkspaceTextFile: async () => null,
         readUserDesignSystemFile: async () => null,
         renderDesignSystemPreview: (id: string, body: string) =>

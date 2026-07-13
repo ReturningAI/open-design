@@ -71,7 +71,12 @@ export interface RegisterDesignSystemRoutesDeps extends RouteDeps<'db' | 'paths'
     publishUserDesignSystemWorkspaceProject: (db: DbHandle, id: string) => Promise<unknown | null>;
     resolveUserPublishedSnapshot: (db: DbHandle, id: string) => Promise<{
       prompt: { body: string };
-      manifest: Record<string, unknown>;
+      packageRoot: string;
+      manifest: {
+        revisionId: string;
+        files: Array<{ path: string; sha256: string; size: number; mode: number }>;
+        [key: string]: unknown;
+      };
     } | null>;
     restoreUserDesignSystemBackup: (
       db: DbHandle,
@@ -84,6 +89,15 @@ export interface RegisterDesignSystemRoutesDeps extends RouteDeps<'db' | 'paths'
       bytes: Buffer;
       contentType: string;
       updatedAt: string;
+    } | null>;
+    readDesignSystemWorkspaceFile: (db: DbHandle, id: string, filePath: string) => Promise<{
+      buffer: Buffer;
+      name?: string;
+      path?: string;
+      size?: number;
+      mtime?: number;
+      mime?: string;
+      kind?: string;
     } | null>;
     readDesignSystemWorkspaceTextFile: (db: DbHandle, summary: AvailableDesignSystemSummary | undefined, filePath: string) => Promise<string | null>;
     readUserDesignSystemFile: (root: string, id: string, filePath: string) => Promise<DesignSystemFileDetail | null>;
@@ -132,6 +146,7 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
     readAvailableDesignSystem,
     readAvailableDesignSystemPackageInfo,
     readAvailableDesignSystemStaticFile,
+    readDesignSystemWorkspaceFile,
     readDesignSystemWorkspaceTextFile,
     readUserDesignSystemFile,
     renderDesignSystemPreview,
@@ -473,11 +488,34 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.get('/api/design-systems/:id/files', async (req, res) => {
     try {
+      const requestedView = req.query.view === 'draft' || req.query.view === 'published'
+        ? req.query.view
+        : 'source';
+      if (requestedView === 'draft') {
+        const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id) as {
+          sync?: { files?: unknown[] };
+        } | null;
+        if (!status) return res.status(404).json({ error: 'editable design system not found' });
+        return res.json({ view: requestedView, files: status.sync?.files ?? [] });
+      }
+      if (requestedView === 'published') {
+        const snapshot = await resolveUserPublishedSnapshot(db, req.params.id);
+        if (!snapshot) {
+          return res.status(409).json({
+            error: { code: 'DESIGN_SYSTEM_NOT_PUBLISHED', message: 'no verified published snapshot exists' },
+          });
+        }
+        return res.json({
+          view: requestedView,
+          revisionId: snapshot.manifest.revisionId,
+          files: snapshot.manifest.files,
+        });
+      }
       const files = await listUserDesignSystemFiles(USER_DESIGN_SYSTEMS_DIR, req.params.id);
       if (!files) {
         return res.status(404).json({ error: 'editable design system not found' });
       }
-      res.json({ files });
+      res.json({ view: requestedView, files });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
@@ -486,13 +524,48 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
   app.get('/api/design-systems/:id/file', async (req, res) => {
     try {
       const requestedPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const requestedView = req.query.view === 'draft' || req.query.view === 'published'
+        ? req.query.view
+        : 'source';
+      if (requestedView === 'draft') {
+        const file = await readDesignSystemWorkspaceFile(db, req.params.id, requestedPath);
+        if (!file) return res.status(404).json({ error: 'design system draft file not found' });
+        return res.json({
+          file: {
+            path: file.path ?? file.name ?? requestedPath,
+            name: path.posix.basename(file.path ?? file.name ?? requestedPath),
+            kind: file.kind ?? 'asset',
+            size: file.buffer.length,
+            ...(typeof file.mtime === 'number' ? { updatedAt: new Date(file.mtime).toISOString() } : {}),
+            contentBase64: file.buffer.toString('base64'),
+          },
+        });
+      }
+      if (requestedView === 'published') {
+        const snapshot = await resolveUserPublishedSnapshot(db, req.params.id);
+        if (!snapshot) {
+          return res.status(409).json({
+            error: { code: 'DESIGN_SYSTEM_NOT_PUBLISHED', message: 'no verified published snapshot exists' },
+          });
+        }
+        const entry = snapshot.manifest.files.find((candidate) => candidate.path === requestedPath);
+        if (!entry) return res.status(404).json({ error: 'design system published file not found' });
+        const bytes = await fsp.readFile(path.join(snapshot.packageRoot, entry.path));
+        return res.json({
+          file: {
+            ...entry,
+            name: path.posix.basename(entry.path),
+            contentBase64: bytes.toString('base64'),
+          },
+        });
+      }
       const file = await readUserDesignSystemFile(
         USER_DESIGN_SYSTEMS_DIR,
         req.params.id,
         requestedPath,
       );
       if (!file) return res.status(404).json({ error: 'design system file not found' });
-      res.json({ file });
+      res.json({ file: { ...file, view: requestedView } });
     } catch (err) {
       res.status(500).json({ error: String(err) });
     }
