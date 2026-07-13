@@ -210,6 +210,69 @@ describe('project design system route gates', () => {
     expect(await readFile(path.join(workspaceDir, 'styles', 'tokens.css'), 'utf8')).toContain('draft-edit');
     await expect(treeDigest(sourceDir)).resolves.toBe(sourceBeforeConflict);
 
+    const sourceBeforeLegacyWrites = await treeDigest(sourceDir);
+    const patchResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(installed.designSystem.id)}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'External Draft Renamed',
+          body: '# Draft-only body\n',
+        }),
+      },
+    );
+    expect(patchResp.status).toBe(200);
+    await expect(readFile(path.join(workspaceDir, 'DESIGN.md'), 'utf8')).resolves.toBe(
+      '# Draft-only body\n',
+    );
+    await expect(readFile(path.join(sourceDir, 'DESIGN.md'), 'utf8')).resolves.toBe(
+      '# External Sync Fixture\n',
+    );
+    await expect(treeDigest(sourceDir)).resolves.toBe(sourceBeforeLegacyWrites);
+
+    const revisionJobResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(installed.designSystem.id)}/revision-jobs`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feedback: 'Increase contrast in the draft.' }),
+      },
+    );
+    expect(revisionJobResp.status).toBe(202);
+    const revisionJob = (await revisionJobResp.json()) as { job: { id: string } };
+    let completedJob: { status: string; revisionId?: string } | undefined;
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const jobResp = await fetch(
+        `${baseUrl}/api/design-systems/generation-jobs/${encodeURIComponent(revisionJob.job.id)}`,
+      );
+      const body = (await jobResp.json()) as { job?: { status: string; revisionId?: string } };
+      if (body.job?.status === 'succeeded' || body.job?.status === 'failed') {
+        completedJob = body.job;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    expect(completedJob?.status).toBe('succeeded');
+    expect(completedJob?.revisionId).toBeTruthy();
+
+    const acceptResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(installed.designSystem.id)}/revisions/${encodeURIComponent(completedJob?.revisionId ?? '')}`,
+      {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: 'accepted' }),
+      },
+    );
+    expect(acceptResp.status).toBe(200);
+    await expect(readFile(path.join(workspaceDir, 'DESIGN.md'), 'utf8')).resolves.toContain(
+      'Increase contrast in the draft.',
+    );
+    await expect(readFile(path.join(sourceDir, 'DESIGN.md'), 'utf8')).resolves.toBe(
+      '# External Sync Fixture\n',
+    );
+    await expect(treeDigest(sourceDir)).resolves.toBe(sourceBeforeLegacyWrites);
+
     const deleteResp = await fetch(
       `${baseUrl}/api/design-systems/${encodeURIComponent(installed.designSystem.id)}`,
       { method: 'DELETE' },

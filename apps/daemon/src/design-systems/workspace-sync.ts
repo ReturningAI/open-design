@@ -150,7 +150,10 @@ export async function inspectDesignSystemWorkspaceSync(
   assertAbsoluteDirectoryInput(input);
   const [source, workspace, baseline] = await Promise.all([
     snapshotDesignSystemTree(input.sourceDir, 'source'),
-    snapshotDesignSystemTree(input.workspaceDir, 'workspace'),
+    snapshotDesignSystemTree(input.workspaceDir, 'workspace').catch((error) => {
+      if (isNodeError(error, 'ENOENT')) return {};
+      throw error;
+    }),
     readDesignSystemWorkspaceBaseline(input.runtimeDataDir, input.designSystemId),
   ]);
   return planDesignSystemWorkspaceSync({

@@ -45,12 +45,39 @@ export interface RegisterDesignSystemRoutesDeps extends RouteDeps<'db' | 'paths'
       input: UserDesignSystemInput,
       ownershipRegistration?: CreateUserDesignSystemOwnership,
     ) => Promise<DesignSystemSummary>;
+    createUserDesignSystemBackup: (db: DbHandle, id: string) => Promise<{
+      id: string;
+      createdAt: string;
+      verified: true;
+      manifest: unknown;
+    } | null>;
     deleteUserDesignSystem: (root: string, id: string) => Promise<boolean>;
-    ensureUserDesignSystemWorkspaceProject: (db: DbHandle, id: string) => Promise<DesignSystemWorkspaceProject | null>;
+    ensureUserDesignSystemWorkspaceProject: (
+      db: DbHandle,
+      id: string,
+      options?: { replaceConflicts?: boolean },
+    ) => Promise<(DesignSystemWorkspaceProject & { sync?: unknown }) | null>;
+    inspectUserDesignSystemWorkspaceProject: (db: DbHandle, id: string) => Promise<unknown | null>;
     listAllDesignSystems: () => Promise<AvailableDesignSystemSummary[]>;
+    listUserDesignSystemBackups: (id: string) => Promise<Array<{
+      id: string;
+      createdAt: string;
+      verified: true;
+      manifest: unknown;
+    }>>;
     listUserDesignSystemFiles: (root: string, id: string) => Promise<DesignSystemFileSummary[] | null>;
-    listUserDesignSystemRevisions: (root: string, id: string) => Promise<DesignSystemRevision[] | null>;
-    prepareDesignTokenContractRebuild: (root: string, id: string, options?: { force?: boolean }) => Promise<DesignTokenContractRebuildPreparation>;
+    listUserDesignSystemWorkspaceRevisions: (db: DbHandle, id: string) => Promise<DesignSystemRevision[] | null>;
+    prepareUserDesignTokenContractRebuild: (db: DbHandle, id: string, options?: { force?: boolean }) => Promise<DesignTokenContractRebuildPreparation>;
+    publishUserDesignSystemWorkspaceProject: (db: DbHandle, id: string) => Promise<unknown | null>;
+    resolveUserPublishedSnapshot: (db: DbHandle, id: string) => Promise<{
+      prompt: { body: string };
+      manifest: Record<string, unknown>;
+    } | null>;
+    restoreUserDesignSystemBackup: (
+      db: DbHandle,
+      id: string,
+      backupId: string,
+    ) => Promise<unknown | null>;
     readAvailableDesignSystem: (id: string) => Promise<string | null>;
     readAvailableDesignSystemPackageInfo: (id: string) => Promise<DesignSystemPackageInfo | null>;
     readAvailableDesignSystemStaticFile: (id: string, filePath: string) => Promise<{
@@ -62,8 +89,8 @@ export interface RegisterDesignSystemRoutesDeps extends RouteDeps<'db' | 'paths'
     readUserDesignSystemFile: (root: string, id: string, filePath: string) => Promise<DesignSystemFileDetail | null>;
     renderDesignSystemPreview: (id: string, body: string) => string;
     renderDesignSystemShowcase: (id: string, body: string) => string;
-    updateUserDesignSystem: (root: string, id: string, input: UserDesignSystemInput) => Promise<DesignSystemSummary | null>;
-    updateUserDesignSystemRevisionStatus: (root: string, id: string, revisionId: string, status: 'accepted' | 'rejected') => Promise<DesignSystemRevision | null>;
+    updateUserDesignSystemDraft: (db: DbHandle, id: string, input: UserDesignSystemInput) => Promise<(DesignSystemSummary & { body: string }) | null>;
+    updateUserDesignSystemWorkspaceRevisionStatus: (db: DbHandle, id: string, revisionId: string, status: 'accepted' | 'rejected') => Promise<DesignSystemRevision | null>;
   };
   generationJobs: {
     get: (jobId: string) => DesignSystemGenerationJob | null;
@@ -90,12 +117,18 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
   const {
     buildUserDesignSystemArchive,
     createUserDesignSystem,
+    createUserDesignSystemBackup,
     deleteUserDesignSystem,
     ensureUserDesignSystemWorkspaceProject,
+    inspectUserDesignSystemWorkspaceProject,
     listAllDesignSystems,
+    listUserDesignSystemBackups,
     listUserDesignSystemFiles,
-    listUserDesignSystemRevisions,
-    prepareDesignTokenContractRebuild,
+    listUserDesignSystemWorkspaceRevisions,
+    prepareUserDesignTokenContractRebuild,
+    publishUserDesignSystemWorkspaceProject,
+    resolveUserPublishedSnapshot,
+    restoreUserDesignSystemBackup,
     readAvailableDesignSystem,
     readAvailableDesignSystemPackageInfo,
     readAvailableDesignSystemStaticFile,
@@ -103,8 +136,8 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
     readUserDesignSystemFile,
     renderDesignSystemPreview,
     renderDesignSystemShowcase,
-    updateUserDesignSystem,
-    updateUserDesignSystemRevisionStatus,
+    updateUserDesignSystemDraft,
+    updateUserDesignSystemWorkspaceRevisionStatus,
   } = ctx.designSystems;
   const designSystemGenerationJobs = ctx.generationJobs;
 
@@ -163,8 +196,8 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
       const preparation = await withDesignSystemMutationLock(
         RUNTIME_DATA_DIR,
         req.params.id,
-        () => prepareDesignTokenContractRebuild(
-          USER_DESIGN_SYSTEMS_DIR,
+        () => prepareUserDesignTokenContractRebuild(
+          db,
           req.params.id,
           { force: req.body?.force === true },
         ),
@@ -191,10 +224,7 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.get('/api/design-systems/:id/revisions', async (req, res) => {
     try {
-      const revisions = await listUserDesignSystemRevisions(
-        USER_DESIGN_SYSTEMS_DIR,
-        req.params.id,
-      );
+      const revisions = await listUserDesignSystemWorkspaceRevisions(db, req.params.id);
       if (!revisions) {
         return res.status(404).json({ error: 'editable design system not found' });
       }
@@ -213,8 +243,8 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
       const revision = await withDesignSystemMutationLock(
         RUNTIME_DATA_DIR,
         req.params.id,
-        () => updateUserDesignSystemRevisionStatus(
-          USER_DESIGN_SYSTEMS_DIR,
+        () => updateUserDesignSystemWorkspaceRevisionStatus(
+          db,
           req.params.id,
           req.params.revisionId,
           status,
@@ -236,13 +266,35 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
     try {
       const systems = await listAllDesignSystems();
       const summary = systems.find((s) => s.id === req.params.id);
-      const projectBody = await readDesignSystemWorkspaceTextFile(db, summary, 'DESIGN.md');
-      const body = projectBody ?? await readAvailableDesignSystem(req.params.id);
+      const requestedView = req.query.view === 'published' ? 'published' : 'draft';
+      const published = summary?.source === 'user'
+        ? await resolveUserPublishedSnapshot(db, req.params.id)
+        : null;
+      if (requestedView === 'published' && summary?.source === 'user' && !published) {
+        return res.status(409).json({
+          error: { code: 'DESIGN_SYSTEM_NOT_PUBLISHED', message: 'no verified published snapshot exists' },
+        });
+      }
+      const projectBody = requestedView === 'draft'
+        ? await readDesignSystemWorkspaceTextFile(db, summary, 'DESIGN.md')
+        : null;
+      const body = requestedView === 'published' && published
+        ? published.prompt.body
+        : projectBody ?? await readAvailableDesignSystem(req.params.id);
       if (body === null || !summary) {
         return res.status(404).json({ error: 'design system not found' });
       }
       const packageInfo = await readAvailableDesignSystemPackageInfo(req.params.id);
-      const detail = { ...summary, body, ...(packageInfo ? { packageInfo } : {}) };
+      const state = summary.source === 'user'
+        ? await inspectUserDesignSystemWorkspaceProject(db, req.params.id)
+        : null;
+      const detail = {
+        ...summary,
+        body,
+        view: requestedView,
+        ...(packageInfo ? { packageInfo } : {}),
+        ...(state ? { state } : {}),
+      };
       res.json({ ...detail, designSystem: detail });
     } catch (err) {
       res.status(500).json({ error: String(err) });
@@ -315,6 +367,101 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
     }
   });
 
+  app.get('/api/design-systems/:id/status', async (req, res) => {
+    try {
+      const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id);
+      if (!status) return res.status(404).json({ error: 'editable design system not found' });
+      res.json({ status });
+    } catch (err: any) {
+      res.status(409).json({ error: { code: err?.code ?? 'DESIGN_SYSTEM_STATUS_BLOCKED', message: String(err?.message ?? err) } });
+    }
+  });
+
+  app.post('/api/design-systems/:id/refresh', async (req, res) => {
+    try {
+      const apply = req.body?.apply === true;
+      if (!apply) {
+        const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id);
+        if (!status) return res.status(404).json({ error: 'editable design system not found' });
+        return res.json({ applied: false, status });
+      }
+      const workspace = await ensureUserDesignSystemWorkspaceProject(db, req.params.id, {
+        ...(req.body?.replaceConflicts === true ? { replaceConflicts: true } : {}),
+      });
+      if (!workspace) return res.status(404).json({ error: 'editable design system not found' });
+      const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id);
+      res.json({ applied: true, workspace, status });
+    } catch (err: any) {
+      const code = err?.code ?? 'DESIGN_SYSTEM_REFRESH_BLOCKED';
+      res.status(code === 'DESIGN_SYSTEM_BUSY' ? 409 : 400).json({
+        error: { code, message: String(err?.message ?? err) },
+      });
+    }
+  });
+
+  app.post('/api/design-systems/:id/publish', async (req, res) => {
+    try {
+      const result = await publishUserDesignSystemWorkspaceProject(db, req.params.id);
+      if (!result) return res.status(404).json({ error: 'design-system draft workspace not found' });
+      const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id);
+      res.status(201).json({ ...result as object, status });
+    } catch (err: any) {
+      const code = err?.code ?? 'DESIGN_SYSTEM_PUBLISH_BLOCKED';
+      res.status(code === 'DESIGN_SYSTEM_BUSY' ? 409 : 400).json({
+        error: { code, message: String(err?.message ?? err) },
+      });
+    }
+  });
+
+  app.get('/api/design-systems/:id/backups', async (req, res) => {
+    try {
+      const backups = await listUserDesignSystemBackups(req.params.id);
+      res.json({
+        backups: backups.map((backup) => ({
+          id: backup.id,
+          createdAt: backup.createdAt,
+          verified: backup.verified,
+          manifest: backup.manifest,
+        })),
+      });
+    } catch (err: any) {
+      res.status(400).json({ error: { code: 'DESIGN_SYSTEM_BACKUP_INVALID', message: String(err?.message ?? err) } });
+    }
+  });
+
+  app.post('/api/design-systems/:id/backups', async (req, res) => {
+    try {
+      const backup = await createUserDesignSystemBackup(db, req.params.id);
+      if (!backup) return res.status(404).json({ error: 'design-system draft workspace not found' });
+      res.status(201).json({ backup });
+    } catch (err: any) {
+      const code = err?.code ?? 'DESIGN_SYSTEM_BACKUP_FAILED';
+      res.status(code === 'DESIGN_SYSTEM_BUSY' ? 409 : 400).json({
+        error: { code, message: String(err?.message ?? err) },
+      });
+    }
+  });
+
+  app.post('/api/design-systems/:id/restore', async (req, res) => {
+    try {
+      const backupId = typeof req.body?.backupId === 'string' ? req.body.backupId.trim() : '';
+      if (!backupId || req.body?.confirm !== true) {
+        return res.status(400).json({
+          error: { code: 'RESTORE_CONFIRMATION_REQUIRED', message: 'backupId and confirm=true are required' },
+        });
+      }
+      const restored = await restoreUserDesignSystemBackup(db, req.params.id, backupId);
+      if (!restored) return res.status(404).json({ error: 'editable design system not found' });
+      const status = await inspectUserDesignSystemWorkspaceProject(db, req.params.id);
+      res.json({ restored, status });
+    } catch (err: any) {
+      const code = err?.code ?? 'DESIGN_SYSTEM_RESTORE_BLOCKED';
+      res.status(code === 'DESIGN_SYSTEM_BUSY' ? 409 : 400).json({
+        error: { code, message: String(err?.message ?? err) },
+      });
+    }
+  });
+
   app.get('/api/design-systems/:id/files', async (req, res) => {
     try {
       const files = await listUserDesignSystemFiles(USER_DESIGN_SYSTEMS_DIR, req.params.id);
@@ -375,11 +522,7 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
       const updated = await withDesignSystemMutationLock(
         RUNTIME_DATA_DIR,
         req.params.id,
-        () => updateUserDesignSystem(
-          USER_DESIGN_SYSTEMS_DIR,
-          req.params.id,
-          req.body || {},
-        ),
+        () => updateUserDesignSystemDraft(db, req.params.id, req.body || {}),
       );
       if (!updated) {
         return res.status(404).json({ error: 'editable design system not found' });

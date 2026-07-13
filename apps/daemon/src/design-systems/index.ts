@@ -474,7 +474,15 @@ export async function readDesignSystemAssets(
 ): Promise<DesignSystemAssets> {
   const dirId = stripPrefixAndValidateId(id, id.startsWith('user:') ? 'user:' : '');
   if (!dirId) return {};
-  const brandRoot = path.join(root, dirId);
+  return readDesignSystemAssetsFromPackageRoot(path.join(root, dirId), id);
+}
+
+export async function readDesignSystemAssetsFromPackageRoot(
+  brandRoot: string,
+  id: string,
+): Promise<DesignSystemAssets> {
+  const dirId = stripPrefixAndValidateId(id, id.startsWith('user:') ? 'user:' : '');
+  if (!dirId) return {};
   const manifest = await readProjectManifest(brandRoot, dirId);
   const [usageMd, tokensCss, fixtureHtml, componentsManifestJson] = await Promise.all([
     readManifestFileOptional(brandRoot, manifest?.usage ?? 'USAGE.md'),
@@ -617,6 +625,71 @@ export function digestDesignSystemContext(input: {
     importMode: input.importMode ?? null,
   };
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+export type DesignSystemPromptContext = DesignSystemAssets & {
+  id: string;
+  title: string;
+  body: string;
+  digest: string;
+};
+
+/** Resolve every prompt-bearing field from one explicit package root.
+ *
+ * Unlike resolveDesignSystemAssets this intentionally bypasses the live-root
+ * cache and fallback chain. Published snapshot verification and generation
+ * must derive all bytes from the selected immutable revision only.
+ */
+export async function resolveDesignSystemPromptContextFromRoot(
+  designSystemId: string,
+  title: string,
+  packageParentRoot: string,
+): Promise<DesignSystemPromptContext> {
+  const dirId = stripPrefixAndValidateId(
+    designSystemId,
+    designSystemId.startsWith('user:') ? 'user:' : '',
+  );
+  if (!dirId) throw new Error(`invalid design-system id: ${designSystemId}`);
+  return resolveDesignSystemPromptContextFromPackageRoot(
+    designSystemId,
+    title,
+    path.join(packageParentRoot, dirId),
+  );
+}
+
+export async function resolveDesignSystemPromptContextFromPackageRoot(
+  designSystemId: string,
+  title: string,
+  packageRoot: string,
+): Promise<DesignSystemPromptContext> {
+  const dirId = stripPrefixAndValidateId(
+    designSystemId,
+    designSystemId.startsWith('user:') ? 'user:' : '',
+  );
+  if (!dirId) throw new Error(`invalid design-system id: ${designSystemId}`);
+  const manifest = await readProjectManifest(packageRoot, dirId);
+  const body = await readFileOptional(
+    path.join(packageRoot, manifest?.files.design ?? 'DESIGN.md'),
+  );
+  if (body === undefined) throw new Error(`design-system package is missing DESIGN.md: ${designSystemId}`);
+  const assets = await readDesignSystemAssetsFromPackageRoot(packageRoot, designSystemId);
+  const digest = digestDesignSystemContext({
+    id: designSystemId,
+    title,
+    body,
+    ...(assets.usageMd !== undefined ? { usageMd: assets.usageMd } : {}),
+    ...(assets.tokensCss !== undefined ? { tokensCss: assets.tokensCss } : {}),
+    ...(assets.componentsManifest !== undefined
+      ? { componentsManifest: assets.componentsManifest }
+      : {}),
+    ...(assets.fixtureHtml !== undefined ? { fixtureHtml: assets.fixtureHtml } : {}),
+    ...(assets.pullIndex !== undefined ? { pullIndex: assets.pullIndex } : {}),
+    ...(assets.importMode !== undefined ? { importMode: assets.importMode } : {}),
+  });
+  if (digest === null) {
+    throw new Error(`design-system package has no prompt context: ${designSystemId}`);
+  }
+  return { id: designSystemId, title, body, ...assets, digest };
 }
 
 export async function resolveDesignSystemAssets(

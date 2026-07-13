@@ -1,0 +1,271 @@
+import type http from 'node:http';
+import { randomUUID } from 'node:crypto';
+import { readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+
+import { startServer } from '../src/server.js';
+
+describe('design-system draft and published snapshot routes', () => {
+  let server: http.Server;
+  let baseUrl = '';
+
+  beforeAll(async () => {
+    const started = (await startServer({ port: 0, returnServer: true })) as {
+      url: string;
+      server: http.Server;
+    };
+    baseUrl = started.url;
+    server = started.server;
+  });
+
+  afterAll(() => server
+    ? new Promise<void>((resolve) => server.close(() => resolve()))
+    : undefined);
+
+  it('keeps dry-run read-only, publishes a verified revision, and isolates later draft edits', async () => {
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Published Route ${randomUUID()}`,
+        status: 'draft',
+        body: '# Initial draft\n',
+        artifactMode: 'agent-managed',
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const created = (await createResp.json()) as { designSystem: { id: string } };
+    const id = created.designSystem.id;
+
+    const dryRunResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      },
+    );
+    expect(dryRunResp.status).toBe(200);
+    const dryRun = (await dryRunResp.json()) as {
+      applied: boolean;
+      status: { sync: { status: string }; published: null };
+    };
+    expect(dryRun.applied).toBe(false);
+    expect(dryRun.status.sync.status).toBe('source-ahead');
+    expect(dryRun.status.published).toBeNull();
+
+    const refreshResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      },
+    );
+    expect(refreshResp.status).toBe(200);
+    const refreshed = (await refreshResp.json()) as {
+      workspace: { project: { id: string } };
+      status: { sync: { status: string } };
+    };
+    expect(refreshed.status.sync.status).toBe('clean');
+    const draftProjectId = refreshed.workspace.project.id;
+
+    const publishResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/publish`,
+      { method: 'POST' },
+    );
+    expect(publishResp.status).toBe(201);
+    const published = (await publishResp.json()) as {
+      published: {
+        revisionId: string;
+        backupId: string;
+        publishedPackageDigest: string;
+        promptContextDigest: string;
+      };
+    };
+    expect(published.published.revisionId).toBeTruthy();
+    expect(published.published.publishedPackageDigest).toMatch(/^[a-f0-9]{64}$/);
+    expect(published.published.promptContextDigest).toMatch(/^[a-f0-9]{64}$/);
+
+    const projectResp = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `published-consumer-${randomUUID()}`,
+        name: 'Published consumer',
+        designSystemId: id,
+      }),
+    });
+    expect(projectResp.status).toBe(200);
+
+    const editResp = await fetch(`${baseUrl}/api/projects/${draftProjectId}/files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'DESIGN.md', content: '# Unpublished later draft\n' }),
+    });
+    expect(editResp.status).toBe(200);
+
+    const draftDetailResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=draft`,
+    );
+    const publishedDetailResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=published`,
+    );
+    expect(draftDetailResp.status).toBe(200);
+    expect(publishedDetailResp.status).toBe(200);
+    const draftDetail = (await draftDetailResp.json()) as { designSystem: { body: string } };
+    const publishedDetail = (await publishedDetailResp.json()) as { designSystem: { body: string } };
+    expect(draftDetail.designSystem.body).toBe('# Unpublished later draft\n');
+    expect(publishedDetail.designSystem.body).toBe('# Initial draft\n');
+
+    const statusResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/status`,
+    );
+    expect(statusResp.status).toBe(200);
+    const status = (await statusResp.json()) as {
+      status: {
+        sync: { status: string };
+        published: { revisionId: string; publishedPackageDigest: string };
+      };
+    };
+    expect(status.status.sync.status).toBe('workspace-ahead');
+    expect(status.status.published.revisionId).toBe(published.published.revisionId);
+    expect(status.status.published.publishedPackageDigest).toBe(
+      published.published.publishedPackageDigest,
+    );
+
+    const backupsResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/backups`,
+    );
+    const backupsRaw = await backupsResp.text();
+    expect(backupsResp.status, backupsRaw).toBe(200);
+    const backups = JSON.parse(backupsRaw) as {
+      backups: Array<{ id: string; verified: boolean }>;
+    };
+    expect(backups.backups).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: published.published.backupId, verified: true }),
+    ]));
+
+    const unconfirmedRestore = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/restore`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backupId: published.published.backupId }),
+      },
+    );
+    expect(unconfirmedRestore.status).toBe(400);
+
+    const restoreResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/restore`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ backupId: published.published.backupId, confirm: true }),
+      },
+    );
+    const restoreRaw = await restoreResp.text();
+    expect(restoreResp.status, restoreRaw).toBe(200);
+    const restoredDraftResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=draft`,
+    );
+    const restoredDraft = (await restoredDraftResp.json()) as { designSystem: { body: string } };
+    expect(restoredDraft.designSystem.body).toBe('# Initial draft\n');
+    expect((await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=published`,
+    )).status).toBe(409);
+  });
+
+  it('keeps the legacy PATCH publish contract on the draft and backs up unpublish', async () => {
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Legacy Publish ${randomUUID()}`,
+        status: 'draft',
+        body: '# Initial legacy body\n',
+        artifactMode: 'agent-managed',
+      }),
+    });
+    const created = (await createResp.json()) as { designSystem: { id: string } };
+    const id = created.designSystem.id;
+    expect((await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      },
+    )).status).toBe(200);
+
+    const publishResp = await fetch(`${baseUrl}/api/design-systems/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body: '# Published through legacy PATCH\n', status: 'published' }),
+    });
+    expect(publishResp.status).toBe(200);
+    expect((await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=published`,
+    )).status).toBe(200);
+
+    const backupResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/backups`,
+      { method: 'POST' },
+    );
+    expect(backupResp.status).toBe(201);
+    await expect(backupResp.json()).resolves.toMatchObject({
+      backup: { verified: true },
+    });
+
+    const unpublishResp = await fetch(`${baseUrl}/api/design-systems/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ status: 'draft' }),
+    });
+    expect(unpublishResp.status).toBe(200);
+    expect((await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}?view=published`,
+    )).status).toBe(409);
+    const backups = (await (await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/backups`,
+    )).json()) as { backups: Array<{ verified: boolean }> };
+    expect(backups.backups.filter((backup) => backup.verified).length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('does not trust a source metadata status changed to published after draft migration', async () => {
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Lying Status ${randomUUID()}`,
+        status: 'draft',
+        body: '# Not published\n',
+      }),
+    });
+    const created = (await createResp.json()) as { designSystem: { id: string } };
+    const statusResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(created.designSystem.id)}/status`,
+    );
+    expect(statusResp.status).toBe(200);
+    const dataDir = process.env.OD_DATA_DIR;
+    if (!dataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');
+    const dirId = created.designSystem.id.slice('user:'.length);
+    const metadataPath = path.join(dataDir, 'design-systems', dirId, 'metadata.json');
+    const metadata = JSON.parse(await readFile(metadataPath, 'utf8')) as Record<string, unknown>;
+    metadata.status = 'published';
+    await writeFile(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8');
+    const projectResp = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `lying-status-${randomUUID()}`,
+        name: 'Must be rejected',
+        designSystemId: created.designSystem.id,
+      }),
+    });
+    expect(projectResp.status).toBe(400);
+    const error = (await projectResp.json()) as { error?: { code?: string } };
+    expect(error.error?.code).toBe('DESIGN_SYSTEM_NOT_PUBLISHED');
+  });
+});

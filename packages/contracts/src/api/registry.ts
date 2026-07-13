@@ -292,7 +292,9 @@ export interface DesignSystemSummary {
 
 export interface DesignSystemDetail extends DesignSystemSummary {
   body: string;
+  view?: 'draft' | 'published';
   packageInfo?: DesignSystemPackageInfo;
+  state?: DesignSystemOperationalStatus;
 }
 
 export interface DesignSystemPackageInfo {
@@ -415,6 +417,144 @@ export interface DesignSystemFileResponse {
 export interface DesignSystemWorkspaceResponse {
   project: import('./projects.js').Project;
   files: import('./files.js').ProjectFile[];
+}
+
+export type DesignSystemOwnership =
+  | 'external-local'
+  | 'external-github'
+  | 'daemon-created'
+  | 'brand-owned'
+  | 'built-in'
+  | 'ownership-unknown';
+
+export type DesignSystemWorkspaceSyncStatus =
+  | 'clean'
+  | 'source-ahead'
+  | 'workspace-ahead'
+  | 'diverged'
+  | 'untracked-conflict'
+  | 'orphaned-workspace-edit';
+
+export type DesignSystemWorkspaceFileClassification =
+  | 'clean'
+  | 'source-ahead'
+  | 'workspace-ahead'
+  | 'diverged'
+  | 'untracked-conflict'
+  | 'source-removed'
+  | 'orphaned-workspace-edit';
+
+export interface DesignSystemWorkspaceTreeEntry {
+  sha256: string;
+  size: number;
+  mode: number;
+}
+
+export interface DesignSystemWorkspaceSyncFile {
+  path: string;
+  classification: DesignSystemWorkspaceFileClassification;
+  action: 'none' | 'add' | 'update' | 'remove' | 'adopt-baseline' | 'remove-baseline' | 'preserve';
+  source?: DesignSystemWorkspaceTreeEntry;
+  workspace?: DesignSystemWorkspaceTreeEntry;
+  baseline?: DesignSystemWorkspaceTreeEntry;
+}
+
+export interface DesignSystemWorkspaceSyncPlan {
+  status: DesignSystemWorkspaceSyncStatus;
+  files: DesignSystemWorkspaceSyncFile[];
+  conflicts: string[];
+  sourceDigest: string;
+  workspaceDigest: string;
+  baselineDigest: string;
+}
+
+export interface DesignSystemWorkspaceSyncApplyResult {
+  applied: boolean;
+  backupId: string | null;
+  plan: DesignSystemWorkspaceSyncPlan;
+  finalPlan: DesignSystemWorkspaceSyncPlan;
+}
+
+export interface PublishedDesignSystemRevision {
+  revisionId: string;
+  status: 'published' | 'legacy-captured';
+  publishedPackageDigest: string;
+  promptContextDigest: string;
+  createdAt: string;
+}
+
+export interface DesignSystemOperationalStatus {
+  designSystemId: string;
+  ownership: {
+    ownership: DesignSystemOwnership;
+    migrationStatus: 'registered' | 'migrated' | 'ownership-unknown' | 'manually-classified';
+    readOnly: boolean;
+    sourceKind?: DesignSystemOwnership;
+    locatorFingerprint?: string;
+    reason?: string;
+    backupId?: string;
+  } | null;
+  migration: {
+    status: 'legacy-captured' | 'published-migration-blocked' | 'not-required';
+    migratedAt: string;
+    revisionId?: string;
+    publishedPackageDigest?: string;
+    promptContextDigest?: string;
+    reason?: string;
+  };
+  sync: DesignSystemWorkspaceSyncPlan;
+  draftProjectId: string;
+  draftPackageDigest: string;
+  sourcePackageDigest: string;
+  published: PublishedDesignSystemRevision | null;
+}
+
+export interface DesignSystemStatusResponse {
+  status: DesignSystemOperationalStatus;
+}
+
+export interface RefreshDesignSystemRequest {
+  /** Dry-run is the default. Set true to apply safe actions. */
+  apply?: boolean;
+  /** Requires a verified backup; exact conflicts remain visible in the response. */
+  replaceConflicts?: boolean;
+}
+
+export interface RefreshDesignSystemResponse {
+  applied: boolean;
+  status: DesignSystemOperationalStatus;
+  workspace?: DesignSystemWorkspaceResponse & { sync?: DesignSystemWorkspaceSyncApplyResult };
+}
+
+export interface PublishDesignSystemResponse {
+  published: PublishedDesignSystemRevision & { backupId: string };
+  sync: DesignSystemWorkspaceSyncPlan;
+  status: DesignSystemOperationalStatus;
+}
+
+export interface DesignSystemBackupSummary {
+  id: string;
+  createdAt: string;
+  verified: true;
+  manifest: unknown;
+}
+
+export interface DesignSystemBackupsResponse {
+  backups: DesignSystemBackupSummary[];
+}
+
+export interface CreateDesignSystemBackupResponse {
+  backup: DesignSystemBackupSummary;
+}
+
+export interface RestoreDesignSystemRequest {
+  backupId: string;
+  confirm: true;
+}
+
+export interface RestoreDesignSystemResponse {
+  restored: { backupId: string; restored: true; verified: true };
+  status: DesignSystemOperationalStatus;
 }
 
 export type DesignSystemRevisionStatus = 'pending' | 'accepted' | 'rejected';

@@ -3064,6 +3064,149 @@ process.stdin.on('end', () => {
     );
   });
 
+  it('uses only a verified published user snapshot and blocks corruption before agent launch', async () => {
+    if (!process.env.OD_DATA_DIR) throw new Error('OD_DATA_DIR is required for published snapshot tests');
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Chat Published ${randomUUID()}`,
+        status: 'draft',
+        artifactMode: 'agent-managed',
+        body: '# Published chat body\n',
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const created = await createResp.json() as { designSystem: { id: string } };
+    const designSystemId = created.designSystem.id;
+    const refreshResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      },
+    );
+    const refreshed = await refreshResp.json() as { workspace: { project: { id: string } } };
+    expect(refreshResp.status).toBe(200);
+    const draftProjectId = refreshed.workspace.project.id;
+    const tokenWrite = await fetch(`${baseUrl}/api/projects/${draftProjectId}/files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'tokens.css', content: ':root { --published-only: #112233; }\n' }),
+    });
+    expect(tokenWrite.status).toBe(200);
+    const publishResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/publish`,
+      { method: 'POST' },
+    );
+    expect(publishResp.status).toBe(201);
+    const published = await publishResp.json() as { published: { revisionId: string } };
+
+    const consumerProjectId = `published-chat-consumer-${randomUUID()}`;
+    const projectResp = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: consumerProjectId,
+        name: 'Published chat consumer',
+        designSystemId,
+        skipDiscoveryBrief: true,
+      }),
+    });
+    expect(projectResp.status).toBe(200);
+
+    for (const [name, content] of [
+      ['DESIGN.md', '# Unpublished chat body\n'],
+      ['tokens.css', ':root { --unpublished-only: #ff0000; }\n'],
+    ]) {
+      const editResp = await fetch(`${baseUrl}/api/projects/${draftProjectId}/files`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, content }),
+      });
+      expect(editResp.status).toBe(200);
+    }
+
+    await withFakeAgent(
+      'opencode',
+      `
+let prompt = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { prompt += chunk; });
+process.stdin.on('end', () => {
+  const result = [
+    prompt.includes('# Published chat body') ? 'published-body' : 'missing-published-body',
+    prompt.includes('--published-only: #112233') ? 'published-asset' : 'missing-published-asset',
+    prompt.includes('Unpublished chat body') ? 'leaked-draft-body' : 'draft-body-isolated',
+    prompt.includes('--unpublished-only') ? 'leaked-draft-asset' : 'draft-asset-isolated',
+  ].join('\\n');
+  console.log(JSON.stringify({ type: 'step_start' }));
+  console.log(JSON.stringify({ type: 'text', part: { text: result } }));
+  console.log(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 1, output: 1 } } }));
+  process.exit(0);
+});
+`,
+      async () => {
+        const response = await fetch(`${baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            agentId: 'opencode',
+            projectId: consumerProjectId,
+            conversationId: `published-chat-${randomUUID()}`,
+            message: 'Use the selected design system.',
+          }),
+        });
+        const body = await response.text();
+        expect(response.ok).toBe(true);
+        expect(body).toContain('published-body');
+        expect(body).toContain('published-asset');
+        expect(body).toContain('draft-body-isolated');
+        expect(body).toContain('draft-asset-isolated');
+        expect(body).not.toContain('leaked-draft');
+      },
+    );
+
+    const dirId = designSystemId.slice('user:'.length);
+    const snapshotTokens = join(
+      process.env.OD_DATA_DIR,
+      'design-system-state',
+      encodeURIComponent(designSystemId),
+      'published',
+      published.published.revisionId,
+      'package',
+      dirId,
+      'tokens.css',
+    );
+    writeFileSync(snapshotTokens, ':root { --corrupted: #000000; }\n', 'utf8');
+    const launchMarker = join(tmpdir(), `od-corrupt-launch-${randomUUID()}`);
+    await withFakeAgent(
+      'opencode',
+      `
+const fs = require('node:fs');
+fs.writeFileSync(${JSON.stringify(launchMarker)}, 'launched');
+process.exit(0);
+`,
+      async () => {
+        const response = await fetch(`${baseUrl}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            agentId: 'opencode',
+            projectId: consumerProjectId,
+            conversationId: `corrupt-chat-${randomUUID()}`,
+            message: 'This must not launch.',
+          }),
+        });
+        const body = await response.text();
+        expect(body).toContain('published snapshot is invalid');
+        expect(body).toContain('published package file manifest mismatch');
+        expect(existsSync(launchMarker)).toBe(false);
+      },
+    );
+  });
+
   it('keeps requested design systems separate from missing injected design systems', async () => {
     const missingDesignSystemId = `missing-ds-${randomUUID()}`;
     const projectId = `project-missing-ds-${randomUUID()}`;

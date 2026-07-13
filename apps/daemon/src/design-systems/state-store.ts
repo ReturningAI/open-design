@@ -793,6 +793,30 @@ export async function verifyDesignSystemBackup(
   return verifyBackupDirectory(dir, input.designSystemId, input.backupId);
 }
 
+export async function listDesignSystemBackups(
+  runtimeDataDir: string,
+  designSystemId: string,
+): Promise<DesignSystemBackupRecord[]> {
+  const backupsDir = path.join(designSystemStateDir(runtimeDataDir, designSystemId), 'backups');
+  let entries;
+  try {
+    entries = await readdir(backupsDir, { withFileTypes: true });
+  } catch (error) {
+    if (isNodeError(error, 'ENOENT')) return [];
+    throw error;
+  }
+  const records: DesignSystemBackupRecord[] = [];
+  for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+    if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+    records.push(await verifyDesignSystemBackup({
+      runtimeDataDir,
+      designSystemId,
+      backupId: entry.name,
+    }));
+  }
+  return records.sort((left, right) => right.createdAt.localeCompare(left.createdAt));
+}
+
 export async function restoreDesignSystemBackup(
   input: RestoreDesignSystemBackupInput,
 ): Promise<RestoreDesignSystemBackupResult> {

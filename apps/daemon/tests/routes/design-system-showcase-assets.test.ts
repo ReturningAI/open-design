@@ -32,12 +32,18 @@ function registerRoutes(app: express.Express, staticHtml: string | null) {
     designSystems: {
       buildUserDesignSystemArchive: async () => null,
       createUserDesignSystem: async () => ({}) as never,
+      createUserDesignSystemBackup: async () => null,
       deleteUserDesignSystem: async () => false,
       ensureUserDesignSystemWorkspaceProject: async () => null,
+      inspectUserDesignSystemWorkspaceProject: async () => null,
       listAllDesignSystems: async () => [],
+      listUserDesignSystemBackups: async () => [],
       listUserDesignSystemFiles: async () => null,
-      listUserDesignSystemRevisions: async () => null,
-      prepareDesignTokenContractRebuild: async () => ({ decision: { available: false } }) as never,
+      listUserDesignSystemWorkspaceRevisions: async () => null,
+      prepareUserDesignTokenContractRebuild: async () => ({ decision: { available: false } }) as never,
+      publishUserDesignSystemWorkspaceProject: async () => null,
+      resolveUserPublishedSnapshot: async () => null,
+      restoreUserDesignSystemBackup: async () => null,
       readAvailableDesignSystem: async (id: string) => (id === 'bento' ? '# Bento' : null),
       readAvailableDesignSystemPackageInfo: async () => null,
       readAvailableDesignSystemStaticFile: async (_id: string, filePath: string) =>
@@ -53,8 +59,8 @@ function registerRoutes(app: express.Express, staticHtml: string | null) {
       renderDesignSystemPreview: () => '<!doctype html><title>preview</title>',
       renderDesignSystemShowcase: (id: string, body: string) =>
         `<!doctype html><title>${id} synthetic</title><main>${body}</main>`,
-      updateUserDesignSystem: async () => null,
-      updateUserDesignSystemRevisionStatus: async () => null,
+      updateUserDesignSystemDraft: async () => null,
+      updateUserDesignSystemWorkspaceRevisionStatus: async () => null,
     },
     generationJobs: {
       get: () => null,

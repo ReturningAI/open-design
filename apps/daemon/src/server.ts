@@ -272,13 +272,13 @@ import {
   readDesignSystemStaticFile,
   readUserDesignSystemFile,
   resolveDesignSystemAssets,
+  resolveDesignSystemPromptContextFromPackageRoot,
   updateUserDesignSystem,
   updateUserDesignSystemRevisionStatus,
 } from './design-systems/index.js';
 import { createDesignSystemGenerationJobStore } from './design-systems/generation-jobs.js';
 import { createDesignSystemServerServices } from './design-systems/server-services.js';
 import { withDesignSystemMutationLock } from './design-systems/state-store.js';
-import { prepareDesignTokenContractRebuild } from './design-systems/token-contract-rebuild.js';
 import { registerBrandRoutes } from './brand-routes.js';
 import {
   applyDiffReviewDecisionToCwd,
@@ -870,15 +870,6 @@ for (const dir of [USER_SKILLS_DIR, USER_DESIGN_SYSTEMS_DIR, BRANDS_DIR, USER_DE
 }
 fs.mkdirSync(CRITIQUE_ARTIFACTS_DIR, { recursive: true });
 const orbitService = new OrbitService(RUNTIME_DATA_DIR);
-const designSystemGenerationJobs = createDesignSystemGenerationJobStore({
-  root: USER_DESIGN_SYSTEMS_DIR,
-  createDesignSystem: (root, input) => createUserDesignSystem(root, input, {
-    runtimeDataDir: RUNTIME_DATA_DIR,
-    ownership: 'daemon-created',
-  }),
-  withMutationLock: (designSystemId, operation) =>
-    withDesignSystemMutationLock(RUNTIME_DATA_DIR, designSystemId, operation),
-});
 let routineService = null;
 
 // In-memory OAuth state cache. Lives for the daemon process's lifetime.
@@ -2114,7 +2105,9 @@ export async function startServer({
     });
   }
 
+  const db = openDatabase(PROJECT_ROOT, { dataDir: RUNTIME_DATA_DIR });
   const designSystemServices = createDesignSystemServerServices({
+    db,
     roots: { SKILL_ROOTS, DESIGN_TEMPLATE_ROOTS, ALL_SKILL_LIKE_ROOTS },
     paths: { RUNTIME_DATA_DIR, PROJECTS_DIR, DESIGN_SYSTEMS_DIR, USER_DESIGN_SYSTEMS_DIR },
     skills: { listSkills, findSkillById },
@@ -2138,19 +2131,43 @@ export async function startServer({
     },
   });
   const {
+    createUserDesignSystemBackup,
+    createUserDesignSystemWorkspaceRevision,
     ensureUserDesignSystemWorkspaceProject,
+    inspectUserDesignSystemWorkspaceProject,
     isProjectUsableDesignSystem,
     listAllDesignSystems,
     listAllDesignTemplates,
     listAllSkillLikeEntries,
     listAllSkills,
+    listUserDesignSystemBackups,
+    listUserDesignSystemWorkspaceRevisions,
     readAvailableDesignSystem,
     readAvailableDesignSystemPackageInfo,
     readAvailableDesignSystemStaticFile,
     readDesignSystemWorkspaceTextFile,
+    readUserDesignSystemDraft,
+    prepareUserDesignTokenContractRebuild,
+    publishUserDesignSystemWorkspaceProject,
+    resolveUserPublishedSnapshot,
+    restoreUserDesignSystemBackup,
+    updateUserDesignSystemDraft,
+    updateUserDesignSystemWorkspaceRevisionStatus,
     validateProjectDesignSystemId,
     validateProjectSkillId,
   } = designSystemServices;
+  const designSystemGenerationJobs = createDesignSystemGenerationJobStore({
+    root: USER_DESIGN_SYSTEMS_DIR,
+    createDesignSystem: (root, input) => createUserDesignSystem(root, input, {
+      runtimeDataDir: RUNTIME_DATA_DIR,
+      ownership: 'daemon-created',
+    }),
+    readDesignSystem: (_root, id) => readUserDesignSystemDraft(db, id),
+    createRevision: (_root, id, input) =>
+      createUserDesignSystemWorkspaceRevision(db, id, input),
+    withMutationLock: (designSystemId, operation) =>
+      withDesignSystemMutationLock(RUNTIME_DATA_DIR, designSystemId, operation),
+  });
 
   // Chrome may strip the port from the Origin header on same-origin GET
   // requests. Only use this as a fallback for safe, idempotent GET requests;
@@ -2260,7 +2277,6 @@ export async function startServer({
     }
     next();
   });
-  const db = openDatabase(PROJECT_ROOT, { dataDir: RUNTIME_DATA_DIR });
   // Restore paired browser-extension origins into the in-memory allowlist the
   // /api origin middleware above consults, so a paired clipper survives daemon
   // restarts without re-pairing.
@@ -2999,14 +3015,12 @@ export async function startServer({
       listAllDesignTemplates,
       listAllSkillLikeEntries,
       listAllDesignSystems,
+      listUserDesignSystemBackups,
       mimeFor,
     },
     tokenContractRebuild: {
       maybeStartForImportedDesignSystem: async (designSystemId) => {
-        const preparation = await prepareDesignTokenContractRebuild(
-          USER_DESIGN_SYSTEMS_DIR,
-          designSystemId,
-        );
+        const preparation = await prepareUserDesignTokenContractRebuild(db, designSystemId);
         if (!preparation.revision) return { decision: preparation.decision };
         const job = designSystemGenerationJobs.rebuildTokenContract({
           designSystemId,
@@ -3025,12 +3039,18 @@ export async function startServer({
     designSystems: {
       buildUserDesignSystemArchive,
       createUserDesignSystem,
+      createUserDesignSystemBackup,
       deleteUserDesignSystem,
       ensureUserDesignSystemWorkspaceProject,
+      inspectUserDesignSystemWorkspaceProject,
       listAllDesignSystems,
+      listUserDesignSystemBackups,
       listUserDesignSystemFiles,
-      listUserDesignSystemRevisions,
-      prepareDesignTokenContractRebuild,
+      listUserDesignSystemWorkspaceRevisions,
+      prepareUserDesignTokenContractRebuild,
+      publishUserDesignSystemWorkspaceProject,
+      resolveUserPublishedSnapshot,
+      restoreUserDesignSystemBackup,
       readAvailableDesignSystem,
       readAvailableDesignSystemPackageInfo,
       readAvailableDesignSystemStaticFile,
@@ -3038,8 +3058,8 @@ export async function startServer({
       readUserDesignSystemFile,
       renderDesignSystemPreview,
       renderDesignSystemShowcase,
-      updateUserDesignSystem,
-      updateUserDesignSystemRevisionStatus,
+      updateUserDesignSystemDraft,
+      updateUserDesignSystemWorkspaceRevisionStatus,
     },
     generationJobs: designSystemGenerationJobs,
   });
@@ -3795,21 +3815,51 @@ export async function startServer({
     let activeDesignSystemId = null;
     let designSystemDigest = null;
     if (effectiveDesignSystemId) {
-      let systems = await listAllDesignSystems();
-      let summary = systems.find((s) => s.id === effectiveDesignSystemId);
-      if (summary?.source === 'user') {
-        await ensureUserDesignSystemWorkspaceProject(db, effectiveDesignSystemId);
-        systems = await listAllDesignSystems();
-        summary = systems.find((s) => s.id === effectiveDesignSystemId);
-      }
+      const systems = await listAllDesignSystems();
+      const summary = systems.find((s) => s.id === effectiveDesignSystemId);
       const editingOwnDraftDesignSystem =
         project?.metadata?.importedFrom === 'design-system'
         && project.designSystemId === effectiveDesignSystemId;
       designSystemTitle = summary?.title;
-      if (summary && (isProjectUsableDesignSystem(summary) || editingOwnDraftDesignSystem)) {
-        const workspaceBody = await readDesignSystemWorkspaceTextFile(db, summary, 'DESIGN.md');
+      if (summary?.source === 'user') {
+        const selected = editingOwnDraftDesignSystem
+          ? await (async () => {
+              const workspace = await ensureUserDesignSystemWorkspaceProject(
+                db,
+                effectiveDesignSystemId,
+              );
+              if (!workspace) return null;
+              const workspaceRoot = resolveProjectDir(
+                PROJECTS_DIR,
+                workspace.project.id,
+                workspace.project.metadata,
+              );
+              return resolveDesignSystemPromptContextFromPackageRoot(
+                effectiveDesignSystemId,
+                workspace.project.name ?? summary.title ?? effectiveDesignSystemId,
+                workspaceRoot,
+              );
+            })()
+          : await resolveUserPublishedSnapshot(db, effectiveDesignSystemId).then(
+              (snapshot) => snapshot?.prompt ?? null,
+            );
+        if (selected) {
+          designSystemTitle = selected.title;
+          designSystemBody = selected.body;
+          designSystemUsageMd = selected.usageMd;
+          designSystemTokensCss = selected.tokensCss;
+          designSystemComponentsManifest = selected.componentsManifest;
+          designSystemFixtureHtml = selected.fixtureHtml;
+          designSystemPullIndex = selected.pullIndex;
+          designSystemImportMode = selected.importMode;
+          designSystemCraftApplies = Array.isArray(selected.craftApplies) ? selected.craftApplies : [];
+          designSystemCraftExemptions = Array.isArray(selected.craftExemptions) ? selected.craftExemptions : [];
+          activeDesignSystemId = effectiveDesignSystemId;
+          designSystemDigest = selected.digest;
+        }
+      } else if (summary && isProjectUsableDesignSystem(summary)) {
         const registryBody = await readAvailableDesignSystem(effectiveDesignSystemId);
-        designSystemBody = (workspaceBody ?? registryBody) ?? undefined;
+        designSystemBody = registryBody ?? undefined;
         // Single seam: env gate + built-in→user-installed fallback chain
         // live together inside `resolveDesignSystemAssets` so the whole
         // server-side asset-resolution path can be tested end-to-end
