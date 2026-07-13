@@ -14,6 +14,7 @@ import {
   designSystemStateDir,
   getDesignSystemOwnershipStatus,
   listDesignSystemBackups,
+  migrateLegacyDesignSystemOwnership,
   readDesignSystemOwnership,
   restoreDesignSystemBackup,
   type DesignSystemMetadataPair,
@@ -156,7 +157,15 @@ export function createDesignSystemServerServices({
     installed = await Promise.all(installed.map(async (summary) => {
       if (summary.source !== 'user') return summary;
       try {
-        const ownership = await readDesignSystemOwnership(paths.RUNTIME_DATA_DIR, summary.id);
+        const dirId = summary.id.slice('user:'.length);
+        const installedDir = path.join(paths.USER_DESIGN_SYSTEMS_DIR, dirId);
+        const ownership = (await readDesignSystemOwnership(paths.RUNTIME_DATA_DIR, summary.id))
+          ?? await migrateLegacyDesignSystemOwnership({
+            runtimeDataDir: paths.RUNTIME_DATA_DIR,
+            designSystemId: summary.id,
+            installedDir,
+            builtInRoots: [paths.DESIGN_SYSTEMS_DIR],
+          });
         if (!ownership || ownership.ownership === 'ownership-unknown') return summary;
         const projectId = projectBackedDesignSystemProjectId(
           summary.id,
@@ -170,7 +179,6 @@ export function createDesignSystemServerServices({
           projectId,
           project?.metadata,
         );
-        const dirId = summary.id.slice('user:'.length);
         const sourceDir = ownership.ownership === 'external-local'
           ? ownership.source?.canonicalLocator
           : path.join(paths.USER_DESIGN_SYSTEMS_DIR, dirId);

@@ -1,6 +1,7 @@
 import type http from 'node:http';
 import { randomUUID } from 'node:crypto';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
@@ -308,5 +309,52 @@ describe('design-system draft and published snapshot routes', () => {
     expect(projectResp.status).toBe(400);
     const error = (await projectResp.json()) as { error?: { code?: string } };
     expect(error.error?.code).toBe('DESIGN_SYSTEM_NOT_PUBLISHED');
+  });
+
+  it('auto-migrates a legacy external-local symlink before creating its draft workspace', async () => {
+    const dataDir = process.env.OD_DATA_DIR;
+    if (!dataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');
+    const slug = `legacy-local-${randomUUID()}`;
+    const source = await mkdtemp(path.join(tmpdir(), `${slug}-`));
+    const installed = path.join(dataDir, 'design-systems', slug);
+    const body = '# Legacy external package\n';
+    try {
+      await writeFile(path.join(source, 'DESIGN.md'), body, 'utf8');
+      await writeFile(path.join(source, 'metadata.json'), JSON.stringify({
+        title: 'Legacy external package',
+        status: 'published',
+      }), 'utf8');
+      await mkdir(path.dirname(installed), { recursive: true });
+      await symlink(source, installed, 'dir');
+
+      const statusResp = await fetch(
+        `${baseUrl}/api/design-systems/${encodeURIComponent(`user:${slug}`)}/status`,
+      );
+      const statusRaw = await statusResp.text();
+      expect(statusResp.status, statusRaw).toBe(200);
+      const status = JSON.parse(statusRaw) as {
+        status: {
+          ownership: { ownership: string; migrationStatus: string };
+          migration: { status: string };
+          published: { status: string };
+        };
+      };
+      expect(status.status.ownership).toMatchObject({
+        ownership: 'external-local',
+        migrationStatus: 'migrated',
+      });
+      expect(status.status.migration.status).toBe('legacy-captured');
+      expect(status.status.published.status).toBe('legacy-captured');
+
+      const publishedResp = await fetch(
+        `${baseUrl}/api/design-systems/${encodeURIComponent(`user:${slug}`)}?view=published`,
+      );
+      expect(publishedResp.status).toBe(200);
+      const published = (await publishedResp.json()) as { body: string };
+      expect(published.body).toBe(body);
+    } finally {
+      await rm(installed, { force: true });
+      await rm(source, { recursive: true, force: true });
+    }
   });
 });
