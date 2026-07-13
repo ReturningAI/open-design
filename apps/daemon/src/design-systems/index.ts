@@ -214,34 +214,6 @@ type AtomicTextFileSnapshot =
   | { existed: true; content: string }
   | { existed: false };
 
-export const LEGACY_DESIGN_SYSTEM_ARTIFACTS = [
-  {
-    legacyPath: 'preview/colors-ui-palette.html',
-    replacementPaths: ['preview/colors-primary.html'],
-  },
-  {
-    legacyPath: 'preview/colors-node-types.html',
-    replacementPaths: ['preview/colors-theme-light.html', 'preview/colors-theme-dark.html'],
-  },
-  {
-    legacyPath: 'preview/typography-scale.html',
-    replacementPaths: ['preview/typography-specimens.html'],
-  },
-  {
-    legacyPath: 'preview/spacing-system.html',
-    replacementPaths: ['preview/spacing-tokens.html', 'preview/spacing-radius.html', 'preview/spacing-shadows.html'],
-  },
-  {
-    legacyPath: 'preview/logo-variants.html',
-    replacementPaths: ['preview/brand-assets.html'],
-  },
-  {
-    legacyPath: 'ui_kits/generated_interface',
-    replacementPaths: ['ui_kits/app/index.html'],
-    removeDirectory: true,
-  },
-] as const;
-
 export type UserDesignSystemInput = {
   title?: string;
   summary?: string;
@@ -1291,49 +1263,6 @@ export async function updateUserDesignSystem(
   return listed.find((s) => s.id === `user:${dirId}`) ?? null;
 }
 
-// A design-system workspace project mirrors its design system's title:
-// ensureUserDesignSystemWorkspaceProject re-stamps the project name from
-// the registry title every time the workspace is ensured, so a rename
-// applied only to the project row silently reverts on the next open.
-// Renames on these projects must instead be written through to the
-// design-system title — the sync then carries the new name back onto the
-// project and both records agree.
-export function workspaceRenameDesignSystemId(project: {
-  designSystemId?: string | null;
-  metadata?: unknown;
-}): string | null {
-  const id = typeof project?.designSystemId === 'string' ? project.designSystemId : '';
-  if (!id.startsWith('user:')) return null;
-  const metadata = project?.metadata;
-  const importedFrom =
-    metadata && typeof metadata === 'object'
-      ? (metadata as Record<string, unknown>).importedFrom
-      : undefined;
-  return importedFrom === 'design-system' ? id : null;
-}
-
-// 'not-applicable': the project is not a design-system workspace (or the
-// name is blank) — the rename does not involve a design system at all.
-// 'propagated': the bound design system's title now matches the new name.
-// 'failed': the project IS bound to a user design system but the title
-// could not be written through (e.g. the entry is missing on disk).
-// Callers must not persist the project-row rename on 'failed' — doing so
-// recreates the silent revert this write-through exists to prevent.
-export type WorkspaceRenamePropagation = 'not-applicable' | 'propagated' | 'failed';
-
-export async function propagateWorkspaceProjectRename(
-  root: string,
-  project: { designSystemId?: string | null; metadata?: unknown },
-  name: unknown,
-): Promise<WorkspaceRenamePropagation> {
-  const id = workspaceRenameDesignSystemId(project);
-  if (!id) return 'not-applicable';
-  const title = typeof name === 'string' ? name.trim() : '';
-  if (!title) return 'not-applicable';
-  const updated = await updateUserDesignSystem(root, id, { title });
-  return updated != null ? 'propagated' : 'failed';
-}
-
 export async function linkUserDesignSystemProject(
   root: string,
   id: string,
@@ -1348,11 +1277,10 @@ export async function linkUserDesignSystemProject(
   } catch {
     return null;
   }
-  const existingMeta = await readUserMetadata(root, dirId);
-  await writeUserMetadata(root, dirId, {
-    ...existingMeta,
-    projectId: cleanProjectId,
-  });
+  // Runtime linkage is daemon-owned state. Keep this legacy helper read-only so
+  // callers cannot write metadata.json through an external package symlink.
+  // Existing metadata.projectId values remain readable for old installs.
+  void cleanProjectId;
   const listed = await listDesignSystems(root, {
     idPrefix: 'user:',
     source: 'user',
@@ -1494,7 +1422,6 @@ export async function listUserDesignSystemFiles(
   } catch {
     return null;
   }
-  await ensureGeneratedDesignSystemFiles(root, dirId);
   const files: DesignSystemFileSummary[] = [];
   await collectDesignSystemFiles(base, '', files);
   return files.sort((a, b) => {
@@ -1517,7 +1444,6 @@ export async function readUserDesignSystemFile(
   const filePath = path.resolve(base, cleanPath);
   if (filePath !== resolvedBase && !filePath.startsWith(`${resolvedBase}${path.sep}`))
     return null;
-  await ensureGeneratedDesignSystemFiles(root, dirId);
   try {
     const stats = await stat(filePath);
     if (!stats.isFile()) return null;
@@ -1554,8 +1480,6 @@ export async function buildUserDesignSystemArchive(
   } catch {
     return null;
   }
-  await ensureGeneratedDesignSystemFiles(root, dirId);
-
   const summaries: DesignSystemFileSummary[] = [];
   await collectDesignSystemFiles(base, '', summaries);
   const fileEntries = summaries.filter((entry) => entry.kind !== 'folder');
@@ -1742,208 +1666,6 @@ export function buildDesignSystemSkillsMarkdown(input: {
   lines.push('');
 
   return lines.join('\n');
-}
-
-async function ensureGeneratedDesignSystemFiles(root: string, id: string): Promise<void> {
-  const metadata = await readUserMetadata(root, id);
-  await migrateLegacyDesignSystemPackage(root, id, metadata);
-  if (metadata.artifactMode === 'agent-managed') return;
-  try {
-    const existing = await stat(path.join(root, id, 'README.md'));
-    if (existing.isFile()) return;
-  } catch {
-    // Generate the derived review files below.
-  }
-  try {
-    const body = await readFile(path.join(root, id, 'DESIGN.md'), 'utf8');
-    const title = normalizeTitle(metadata.title ?? firstHeading(body) ?? id);
-    const category = metadata.category ?? extractCategory(body) ?? 'Custom';
-    const surface = metadata.surface ?? extractSurface(body) ?? 'web';
-    await writeGeneratedDesignSystemFiles(root, id, {
-      title,
-      category,
-      surface,
-      summary: summarize(body),
-      ...(metadata.provenance ? { provenance: metadata.provenance } : {}),
-      ...(metadata.provenance ? { sourceNotes: provenanceToNotes(metadata.provenance) } : {}),
-      body,
-    });
-  } catch {
-    // Listing/reading still returns whatever exists.
-  }
-}
-
-async function migrateLegacyDesignSystemPackage(
-  root: string,
-  id: string,
-  metadata: UserDesignSystemMetadata,
-): Promise<void> {
-  const dir = path.join(root, id);
-  let body = '';
-  try {
-    body = await readFile(path.join(dir, 'DESIGN.md'), 'utf8');
-  } catch {
-    return;
-  }
-  const title = normalizeTitle(metadata.title ?? firstHeading(body) ?? id);
-  const summary = summarize(body) || 'A reusable Open Design design system.';
-  const palette = normalizeSwatches(body);
-  const copyIfMissing = async (from: string, to: string): Promise<boolean> => {
-    const fromPath = path.join(dir, ...from.split('/'));
-    const toPath = path.join(dir, ...to.split('/'));
-    try {
-      const existing = await stat(toPath);
-      if (existing.isFile()) return false;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    let content: Buffer;
-    try {
-      content = await readFile(fromPath);
-    } catch (err) {
-      if (isAbsenceError(err)) return false;
-      throw err;
-    }
-    await mkdir(path.dirname(toPath), { recursive: true });
-    await writeFile(toPath, content);
-    return true;
-  };
-  const writeIfMissing = async (relativePath: string, content: string): Promise<boolean> => {
-    const target = path.join(dir, ...relativePath.split('/'));
-    try {
-      const existing = await stat(target);
-      if (existing.isFile()) return false;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, content, 'utf8');
-    return true;
-  };
-
-  const migratedArtifacts = await Promise.all([
-    copyIfMissing('preview/colors-ui-palette.html', 'preview/colors-primary.html'),
-    copyIfMissing('preview/colors-node-types.html', 'preview/colors-theme-light.html'),
-    copyIfMissing('preview/colors-node-types.html', 'preview/colors-theme-dark.html'),
-    copyIfMissing('preview/typography-scale.html', 'preview/typography-specimens.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-tokens.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-radius.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-shadows.html'),
-    copyIfMissing('preview/logo-variants.html', 'preview/brand-assets.html'),
-    copyIfMissing('ui_kits/generated_interface/index.html', 'ui_kits/app/index.html'),
-  ]);
-
-  const appKitExists = await fileExists(path.join(dir, 'ui_kits', 'app', 'index.html'));
-  const hasLegacyArtifacts = await hasAnyLegacyDesignSystemArtifact(dir);
-  if (!hasLegacyArtifacts && !migratedArtifacts.some(Boolean)) {
-    await rewriteLegacyPackageDocumentationReferences(dir);
-    if (appKitExists) await writeDefaultUiKitComponentsIfMissing(dir, title);
-    return;
-  }
-
-  await Promise.all([
-    writeIfMissing(
-      'preview/components-buttons.html',
-      renderComponentCatalogHtml('Buttons', title, summary, palette),
-    ),
-    writeIfMissing(
-      'preview/components-inputs.html',
-      renderComponentCatalogHtml('Inputs', title, summary, palette),
-    ),
-    appKitExists
-      ? writeIfMissing(
-          'ui_kits/app/README.md',
-          `# ${title} UI Kit\n\nThis package was migrated from an earlier Open Design design-system workspace. Use \`index.html\` as the applied interface example and replace it with source-backed modular components when new repository evidence is available.\n`,
-        )
-      : Promise.resolve(false),
-    appKitExists
-      ? writeDefaultUiKitComponentsIfMissing(dir, title)
-      : Promise.resolve(false),
-  ]);
-  await rewriteLegacyPackageDocumentationReferences(dir);
-  await removeLegacyDesignSystemArtifacts(dir);
-}
-
-async function rewriteLegacyPackageDocumentationReferences(dir: string): Promise<void> {
-  await Promise.all(['DESIGN.md', 'README.md', 'SKILL.md', 'ui_kits/app/README.md'].map(async (relativePath) => {
-    const target = path.join(dir, ...relativePath.split('/'));
-    const current = await readFileOptional(target);
-    if (current === undefined) return;
-    const next = rewriteLegacyPackageReferences(current);
-    if (next !== current) await writeFile(target, next, 'utf8');
-  }));
-}
-
-function rewriteLegacyPackageReferences(text: string): string {
-  return text
-    .replaceAll('preview/colors-ui-palette.html', 'preview/colors-primary.html')
-    .replaceAll('preview/colors-node-types.html', 'preview/colors-theme-light.html and preview/colors-theme-dark.html')
-    .replaceAll('preview/typography-scale.html', 'preview/typography-specimens.html')
-    .replaceAll('preview/spacing-system.html', 'preview/spacing-tokens.html, preview/spacing-radius.html, and preview/spacing-shadows.html')
-    .replaceAll('preview/logo-variants.html', 'preview/brand-assets.html')
-    .replaceAll('ui_kits/generated_interface/index.html', 'ui_kits/app/index.html')
-    .replaceAll('ui_kits/generated_interface/', 'ui_kits/app/')
-    .replaceAll('ui_kits/generated_interface', 'ui_kits/app');
-}
-
-async function writeDefaultUiKitComponentsIfMissing(dir: string, title: string): Promise<boolean> {
-  const componentDir = path.join(dir, 'ui_kits', 'app', 'components');
-  let wroteAny = false;
-  await mkdir(componentDir, { recursive: true });
-  for (const { fileName, componentName, purpose } of defaultUiKitComponentSpecs()) {
-    const target = path.join(componentDir, fileName);
-    try {
-      const existing = await stat(target);
-      if (existing.isFile()) {
-        const current = await readFileOptional(target) ?? '';
-        if (!isReplaceableUiKitScaffold(current)) continue;
-      }
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    await writeFile(target, renderUiKitComponent(componentName, title, purpose), 'utf8');
-    wroteAny = true;
-  }
-  return wroteAny;
-}
-
-async function hasAnyLegacyDesignSystemArtifact(dir: string): Promise<boolean> {
-  for (const artifact of LEGACY_DESIGN_SYSTEM_ARTIFACTS) {
-    try {
-      await stat(path.join(dir, ...artifact.legacyPath.split('/')));
-      return true;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-  }
-  return false;
-}
-
-async function removeLegacyDesignSystemArtifacts(dir: string): Promise<void> {
-  await Promise.all(
-    LEGACY_DESIGN_SYSTEM_ARTIFACTS.map(async (artifact) => {
-      const replacementReady = await Promise.all(
-        artifact.replacementPaths.map((replacementPath) =>
-          fileExists(path.join(dir, ...replacementPath.split('/'))),
-        ),
-      );
-      if (!replacementReady.every(Boolean)) return;
-      await rm(path.join(dir, ...artifact.legacyPath.split('/')), {
-        recursive: 'removeDirectory' in artifact && artifact.removeDirectory === true,
-        force: true,
-      });
-    }),
-  );
-}
-
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    const existing = await stat(filePath);
-    return existing.isFile();
-  } catch (err) {
-    if (isAbsenceError(err)) return false;
-    throw err;
-  }
 }
 
 async function collectDesignSystemFiles(
@@ -2293,10 +2015,6 @@ function renderUiKitComponent(name: string, title: string, purpose: string): str
 
 window.${name} = ${name};
 `;
-}
-
-function isReplaceableUiKitScaffold(text: string): boolean {
-  return Buffer.byteLength(text, 'utf8') < 700 && /od-ui-kit-[a-z-]+/u.test(text);
 }
 
 function renderAppUiKitComponent(title: string): string {

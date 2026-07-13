@@ -533,7 +533,7 @@ const mutationLockContext = new AsyncLocalStorage<ReadonlySet<string>>();
 
 type JsonRecord = Record<string, unknown>;
 type RestorePhase = 'prepared' | 'filesystem-swapped' | 'database-committed' | 'complete';
-type RestorePathKind = 'workspace' | 'state' | 'pointer' | 'published';
+type RestorePathKind = 'workspace' | 'state' | 'baseline' | 'pointer' | 'published';
 
 interface BackupManifestEntry {
   path: string;
@@ -593,6 +593,9 @@ interface RestorePaths {
   stateLive: string;
   stateNext: string;
   statePrevious: string;
+  baselineLive: string;
+  baselineNext: string;
+  baselinePrevious: string;
   pointerLive: string;
   pointerNext: string;
   pointerPrevious: string;
@@ -604,9 +607,11 @@ interface RestorePaths {
 interface RestorePresence {
   workspace: boolean;
   state: boolean;
+  baseline: boolean;
   pointer: boolean;
   published: boolean;
   backupState: boolean;
+  backupBaseline: boolean;
   backupPointer: boolean;
   backupPublished: boolean;
 }
@@ -723,6 +728,13 @@ export async function createDesignSystemBackup(
       if (await pathExists(statePath)) {
         await copyRegularFile(statePath, path.join(stagingDir, 'state.json'));
       }
+      const workspaceBaselinePath = path.join(stateDir, 'workspace-baseline.json');
+      if (await pathExists(workspaceBaselinePath)) {
+        await copyRegularFile(
+          workspaceBaselinePath,
+          path.join(stagingDir, 'workspace-baseline.json'),
+        );
+      }
       const pointerPath = path.join(stateDir, 'current-published.json');
       let publishedRevisionId: string | undefined;
       if (await pathExists(pointerPath)) {
@@ -806,9 +818,11 @@ export async function restoreDesignSystemBackup(
       presence: {
         workspace: await pathExists(paths.workspaceLive),
         state: await pathExists(paths.stateLive),
+        baseline: await pathExists(paths.baselineLive),
         pointer: await pathExists(paths.pointerLive),
         published: await pathExists(paths.publishedLive),
         backupState: await pathExists(path.join(backupDir, 'state.json')),
+        backupBaseline: await pathExists(path.join(backupDir, 'workspace-baseline.json')),
         backupPointer: await pathExists(path.join(backupDir, 'current-published.json')),
         backupPublished: await pathExists(path.join(backupDir, 'published')),
       },
@@ -939,6 +953,12 @@ async function prepareRestoreFiles(marker: DesignSystemTransactionMarker, backup
   if (marker.presence.backupState) {
     await copyRegularFile(path.join(backupDir, 'state.json'), marker.paths.stateNext);
   }
+  if (marker.presence.backupBaseline) {
+    await copyRegularFile(
+      path.join(backupDir, 'workspace-baseline.json'),
+      marker.paths.baselineNext,
+    );
+  }
   if (marker.presence.backupPointer) {
     await copyRegularFile(path.join(backupDir, 'current-published.json'), marker.paths.pointerNext);
   }
@@ -955,6 +975,8 @@ async function swapRestoreFiles(
   await swapPath(marker.paths.workspaceLive, marker.paths.workspaceNext, marker.paths.workspacePrevious, marker.presence.workspace, true);
   await testHooks?.beforeSwapPath?.('state');
   await swapPath(marker.paths.stateLive, marker.paths.stateNext, marker.paths.statePrevious, marker.presence.state, marker.presence.backupState);
+  await testHooks?.beforeSwapPath?.('baseline');
+  await swapPath(marker.paths.baselineLive, marker.paths.baselineNext, marker.paths.baselinePrevious, marker.presence.baseline, marker.presence.backupBaseline);
   await testHooks?.beforeSwapPath?.('pointer');
   await swapPath(marker.paths.pointerLive, marker.paths.pointerNext, marker.paths.pointerPrevious, marker.presence.pointer, marker.presence.backupPointer);
   await testHooks?.beforeSwapPath?.('published');
@@ -978,6 +1000,7 @@ async function rollbackRestoreFiles(marker: DesignSystemTransactionMarker): Prom
   const values: Array<[string, string, string, boolean]> = [
     [marker.paths.workspaceLive, marker.paths.workspaceNext, marker.paths.workspacePrevious, marker.presence.workspace],
     [marker.paths.stateLive, marker.paths.stateNext, marker.paths.statePrevious, marker.presence.state],
+    [marker.paths.baselineLive, marker.paths.baselineNext, marker.paths.baselinePrevious, marker.presence.baseline],
     [marker.paths.pointerLive, marker.paths.pointerNext, marker.paths.pointerPrevious, marker.presence.pointer],
     [marker.paths.publishedLive, marker.paths.publishedNext, marker.paths.publishedPrevious, marker.presence.published],
   ];
@@ -1006,6 +1029,12 @@ async function verifyRestoredState(
     throw new Error('restore verification failed: workspace mismatch');
   }
   await verifyRestoredFile(marker.paths.stateLive, backup, 'state.json', marker.presence.backupState);
+  await verifyRestoredFile(
+    marker.paths.baselineLive,
+    backup,
+    'workspace-baseline.json',
+    marker.presence.backupBaseline,
+  );
   await verifyRestoredFile(marker.paths.pointerLive, backup, 'current-published.json', marker.presence.backupPointer);
   if (marker.presence.backupPublished) {
     const expected = backup.manifest.entries
@@ -1050,6 +1079,7 @@ async function finalizeRestoreTransaction(
 ): Promise<void> {
   await rm(marker.paths.workspacePrevious, { recursive: true, force: true });
   await rm(marker.paths.statePrevious, { recursive: true, force: true });
+  await rm(marker.paths.baselinePrevious, { recursive: true, force: true });
   await rm(marker.paths.pointerPrevious, { recursive: true, force: true });
   await rm(marker.paths.publishedPrevious, { recursive: true, force: true });
   await cleanupRestoreTransaction(marker, markerPath);
@@ -1068,6 +1098,7 @@ async function cleanupRestorePaths(paths: RestorePaths): Promise<void> {
   await Promise.all([
     paths.workspaceNext,
     paths.stateNext,
+    paths.baselineNext,
     paths.pointerNext,
     paths.publishedNext,
   ].map((target) => rm(target, { recursive: true, force: true })));
@@ -1081,6 +1112,9 @@ function restorePaths(stateDir: string, workspaceDir: string, transactionId: str
     stateLive: path.join(stateDir, 'state.json'),
     stateNext: path.join(stateDir, `.state.${transactionId}.next`),
     statePrevious: path.join(stateDir, `.state.${transactionId}.previous`),
+    baselineLive: path.join(stateDir, 'workspace-baseline.json'),
+    baselineNext: path.join(stateDir, `.workspace-baseline.${transactionId}.next`),
+    baselinePrevious: path.join(stateDir, `.workspace-baseline.${transactionId}.previous`),
     pointerLive: path.join(stateDir, 'current-published.json'),
     pointerNext: path.join(stateDir, `.current-published.${transactionId}.next`),
     pointerPrevious: path.join(stateDir, `.current-published.${transactionId}.previous`),
@@ -1147,9 +1181,11 @@ function assertRecoveryMarkerMatches(
   const presenceKeys: Array<keyof RestorePresence> = [
     'workspace',
     'state',
+    'baseline',
     'pointer',
     'published',
     'backupState',
+    'backupBaseline',
     'backupPointer',
     'backupPublished',
   ];

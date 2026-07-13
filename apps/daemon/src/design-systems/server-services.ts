@@ -1,6 +1,9 @@
-import fs from 'node:fs';
 import path from 'node:path';
+import { mkdir } from 'node:fs/promises';
 import type Database from 'better-sqlite3';
+
+import { readDesignSystemOwnership } from './state-store.js';
+import { applyDesignSystemWorkspaceSync } from './workspace-sync.js';
 
 type JsonRecord = Record<string, unknown>;
 type SkillEntry = { id: string } & JsonRecord;
@@ -65,6 +68,7 @@ export function createDesignSystemServerServices({
     ALL_SKILL_LIKE_ROOTS: string[];
   };
   paths: {
+    RUNTIME_DATA_DIR: string;
     PROJECTS_DIR: string;
     DESIGN_SYSTEMS_DIR: string;
     USER_DESIGN_SYSTEMS_DIR: string;
@@ -80,12 +84,6 @@ export function createDesignSystemServerServices({
     readDesignSystemStaticFile: (root: string, id: string, filePath: string, options?: Pick<DesignSystemListOptions, 'idPrefix'>) => Promise<DesignSystemStaticFile | null | undefined>;
     listUserDesignSystemFiles: (root: string, id: string) => Promise<Array<{ kind?: string; path: string }> | null | undefined>;
     readUserDesignSystemFile: (root: string, id: string, filePath: string) => Promise<{ path: string; content: string } | null | undefined>;
-    linkUserDesignSystemProject: (root: string, id: string, projectId: string) => Promise<unknown>;
-    LEGACY_DESIGN_SYSTEM_ARTIFACTS: Array<{
-      replacementPaths: string[];
-      legacyPath: string;
-      removeDirectory?: boolean;
-    }>;
   };
   projects: {
     getProject: (db: Database.Database, id: string) => ProjectRecord | null | undefined;
@@ -230,7 +228,14 @@ export function createDesignSystemServerServices({
     return `ds-${dirId}`.slice(0, 128);
   }
 
-  function projectBackedDesignSystemProjectId(id: string, summary: DesignSystemSummary) {
+  function projectBackedDesignSystemProjectId(
+    id: string,
+    summary: DesignSystemSummary,
+    draftProjectId?: string,
+  ) {
+    if (typeof draftProjectId === 'string' && projects.isSafeId(draftProjectId)) {
+      return draftProjectId;
+    }
     if (typeof summary?.projectId === 'string' && projects.isSafeId(summary.projectId)) {
       return summary.projectId;
     }
@@ -241,7 +246,11 @@ export function createDesignSystemServerServices({
     const systems = await listAllDesignSystems();
     const summary = systems.find((s) => s.id === id && s.source === 'user');
     if (!summary) return null;
-    const projectId = projectBackedDesignSystemProjectId(id, summary);
+    const ownership = await readDesignSystemOwnership(paths.RUNTIME_DATA_DIR, id);
+    if (!ownership || ownership.ownership === 'ownership-unknown') {
+      throw new Error(`design system ${id} has no verified writable ownership`);
+    }
+    const projectId = projectBackedDesignSystemProjectId(id, summary, ownership.draftProjectId);
     if (!projectId) return null;
 
     const now = Date.now();
@@ -252,12 +261,54 @@ export function createDesignSystemServerServices({
       sourceFileName: id,
     };
     const existing = projects.getProject(dbHandle, projectId);
-    const projectName = summary.title ?? id;
-    const project = existing
-      ? projects.updateProject(dbHandle, projectId, {
+    // The package title seeds a draft name once. A later workspace rename is
+    // draft-owned state and must neither be overwritten from nor propagated
+    // back into the source package on subsequent opens.
+    const projectName = existing?.name ?? summary.title ?? id;
+    const desiredProject = existing
+      ? {
+          ...existing,
           name: projectName,
           designSystemId: id,
           metadata: { ...(existing.metadata ?? {}), ...metadata },
+          updatedAt: now,
+        }
+      : {
+          id: projectId,
+          name: projectName,
+          skillId: null,
+          designSystemId: id,
+          pendingPrompt: null,
+          metadata,
+          createdAt: now,
+          updatedAt: now,
+        };
+    const workspaceDir = projects.resolveProjectDir(
+      paths.PROJECTS_DIR,
+      projectId,
+      desiredProject.metadata,
+    );
+    await mkdir(workspaceDir, { recursive: true });
+    const dirId = id.slice('user:'.length);
+    const sourceDir = ownership.ownership === 'external-local'
+      ? ownership.source?.canonicalLocator
+      : path.join(paths.USER_DESIGN_SYSTEMS_DIR, dirId);
+    if (!sourceDir || !path.isAbsolute(sourceDir)) {
+      throw new Error(`design system ${id} has no verified source directory`);
+    }
+    const sync = await applyDesignSystemWorkspaceSync({
+      runtimeDataDir: paths.RUNTIME_DATA_DIR,
+      designSystemId: id,
+      sourceDir,
+      workspaceDir,
+      project: existing ?? desiredProject,
+      registry: summary,
+    });
+    const project = existing
+      ? projects.updateProject(dbHandle, projectId, {
+          name: desiredProject.name,
+          designSystemId: desiredProject.designSystemId,
+          metadata: desiredProject.metadata,
           updatedAt: now,
         })
       : projects.insertProject(dbHandle, {
@@ -271,78 +322,12 @@ export function createDesignSystemServerServices({
           updatedAt: now,
         });
     if (!project) return null;
-
-    const files = await designSystems.listUserDesignSystemFiles(paths.USER_DESIGN_SYSTEMS_DIR, id);
-    if (!files) return null;
-    for (const file of files) {
-      if (file.kind === 'folder') continue;
-      const detail = await designSystems.readUserDesignSystemFile(paths.USER_DESIGN_SYSTEMS_DIR, id, file.path);
-      if (!detail) continue;
-      if (existing) {
-        try {
-          const existingFile = await projects.readProjectFile(paths.PROJECTS_DIR, projectId, detail.path, project.metadata);
-          if (!isReplaceableDesignSystemWorkspaceFile(detail.path, existingFile)) continue;
-        } catch (err: unknown) {
-          if (!isNodeErrorCode(err, 'ENOENT')) throw err;
-        }
-      }
-      await projects.writeProjectFile(
-        paths.PROJECTS_DIR,
-        projectId,
-        detail.path,
-        Buffer.from(detail.content, 'utf8'),
-        {},
-        project.metadata,
-      );
-    }
-    await removeLegacyDesignSystemWorkspaceArtifacts(project);
-    await designSystems.linkUserDesignSystemProject(paths.USER_DESIGN_SYSTEMS_DIR, id, project.id);
     const projectFiles = await projects.listFiles(
       paths.PROJECTS_DIR,
       projectId,
       project.metadata ? { metadata: project.metadata } : {},
     );
-    return { project, files: projectFiles };
-  }
-
-  function isReplaceableDesignSystemWorkspaceFile(filePath: string, file: { buffer?: Buffer } | null | undefined) {
-    const buffer = file?.buffer;
-    if (!Buffer.isBuffer(buffer)) return false;
-    const text = buffer.toString('utf8');
-    if (/^ui_kits\/app\/components\/.+\.(jsx|tsx|js|ts|css|html)$/u.test(filePath)) {
-      return buffer.length < 700 && /od-ui-kit-[a-z-]+/u.test(text);
-    }
-    if (!/^(DESIGN\.md|README\.md|SKILL\.md|ui_kits\/app\/README\.md)$/u.test(filePath)) {
-      return false;
-    }
-    return hasLegacyDesignSystemPackageReferences(text);
-  }
-
-  function hasLegacyDesignSystemPackageReferences(text: string) {
-    return /preview\/(colors-node-types|colors-ui-palette|typography-scale|spacing-system|logo-variants)\.html|ui_kits\/generated_interface(?:\/index\.html|\/)?/u.test(text);
-  }
-
-  async function removeLegacyDesignSystemWorkspaceArtifacts(project: ProjectRecord) {
-    if (project?.metadata?.importedFrom !== 'design-system') return;
-    const dir = projects.resolveProjectDir(paths.PROJECTS_DIR, project.id, project.metadata);
-    for (const artifact of designSystems.LEGACY_DESIGN_SYSTEM_ARTIFACTS) {
-      const replacementReady = await Promise.all(
-        artifact.replacementPaths.map(async (replacementPath) => {
-          try {
-            const stats = await fs.promises.stat(path.join(dir, ...replacementPath.split('/')));
-            return stats.isFile();
-          } catch (err: unknown) {
-            if (!isNodeErrorCode(err, 'ENOENT') && !isNodeErrorCode(err, 'ENOTDIR')) throw err;
-            return false;
-          }
-        }),
-      );
-      if (!replacementReady.every(Boolean)) continue;
-      await fs.promises.rm(path.join(dir, ...artifact.legacyPath.split('/')), {
-        recursive: artifact.removeDirectory === true,
-        force: true,
-      });
-    }
+    return { project, files: projectFiles, sync };
   }
 
   async function readDesignSystemWorkspaceTextFile(
@@ -382,13 +367,4 @@ export function createDesignSystemServerServices({
     validateProjectDesignSystemId,
     validateProjectSkillId,
   };
-}
-
-function isNodeErrorCode(error: unknown, code: string): boolean {
-  return (
-    error !== null &&
-    typeof error === 'object' &&
-    'code' in error &&
-    error.code === code
-  );
 }

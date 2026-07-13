@@ -264,8 +264,6 @@ import {
   createUserDesignSystem,
   deleteUserDesignSystem,
   digestDesignSystemContext,
-  LEGACY_DESIGN_SYSTEM_ARTIFACTS,
-  linkUserDesignSystemProject,
   listDesignSystems,
   listUserDesignSystemFiles,
   listUserDesignSystemRevisions,
@@ -2118,7 +2116,7 @@ export async function startServer({
 
   const designSystemServices = createDesignSystemServerServices({
     roots: { SKILL_ROOTS, DESIGN_TEMPLATE_ROOTS, ALL_SKILL_LIKE_ROOTS },
-    paths: { PROJECTS_DIR, DESIGN_SYSTEMS_DIR, USER_DESIGN_SYSTEMS_DIR },
+    paths: { RUNTIME_DATA_DIR, PROJECTS_DIR, DESIGN_SYSTEMS_DIR, USER_DESIGN_SYSTEMS_DIR },
     skills: { listSkills, findSkillById },
     designSystems: {
       listDesignSystems,
@@ -2127,8 +2125,6 @@ export async function startServer({
       readDesignSystemStaticFile,
       listUserDesignSystemFiles,
       readUserDesignSystemFile,
-      linkUserDesignSystemProject,
-      LEGACY_DESIGN_SYSTEM_ARTIFACTS,
     },
     projects: {
       getProject,

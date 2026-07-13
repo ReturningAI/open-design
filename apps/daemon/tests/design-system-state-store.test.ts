@@ -79,6 +79,11 @@ async function createFixture(prefix: string): Promise<{
     ownershipMigration: { status: 'registered', classifiedAt: '2026-07-14T00:00:00.000Z' },
     currentPublishedRevision: 'rev-001',
   }, null, 2)}\n`, 'utf8');
+  await writeFile(
+    path.join(stateDir, 'workspace-baseline.json'),
+    '{"schemaVersion":1,"designSystemId":"user:returning-ai","files":{"DESIGN.md":{"sha256":"baseline","size":14,"mode":420}}}\n',
+    'utf8',
+  );
   await writeFile(path.join(stateDir, 'current-published.json'), '{"revisionId":"rev-001"}\n', 'utf8');
   await writeFile(path.join(stateDir, 'published', 'rev-001', 'manifest.json'), '{"revisionId":"rev-001"}\n', 'utf8');
   await writeFile(path.join(stateDir, 'published', 'rev-001', 'files', 'DESIGN.md'), '# Published\n', 'utf8');
@@ -128,6 +133,7 @@ describe('design-system transactional state store', () => {
     expect(await readJson(path.join(backup.dir, 'project.json'))).toEqual(fixture.metadata.project);
     expect(await readJson(path.join(backup.dir, 'registry.json'))).toEqual(fixture.metadata.registry);
     expect(await readFile(path.join(backup.dir, 'state.json'), 'utf8')).toContain('currentPublishedRevision');
+    expect(await readFile(path.join(backup.dir, 'workspace-baseline.json'), 'utf8')).toContain('DESIGN.md');
     expect(await readFile(path.join(backup.dir, 'current-published.json'), 'utf8')).toContain('rev-001');
     expect(await readFile(path.join(backup.dir, 'published', 'rev-001', 'files', 'DESIGN.md'), 'utf8')).toBe('# Published\n');
     await expect(readFile(path.join(backup.dir, 'backups', 'legacy-backup', 'ignored.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
@@ -250,6 +256,7 @@ describe('design-system transactional state store', () => {
     await writeFile(path.join(fixture.workspaceDir, 'DESIGN.md'), '# Mutated\n', 'utf8');
     await writeFile(path.join(fixture.workspaceDir, 'new.txt'), 'new\n', 'utf8');
     await writeFile(path.join(fixture.stateDir, 'state.json'), '{"mutated":true}\n', 'utf8');
+    await writeFile(path.join(fixture.stateDir, 'workspace-baseline.json'), '{"mutated":true}\n', 'utf8');
     await writeFile(path.join(fixture.stateDir, 'current-published.json'), '{"revisionId":"rev-mutated"}\n', 'utf8');
     let metadata: MetadataPair = {
       project: { id: 'ds-returning-ai', name: 'Mutated' },
@@ -271,6 +278,9 @@ describe('design-system transactional state store', () => {
       designSystemId: DESIGN_SYSTEM_ID,
       currentPublishedRevision: 'rev-001',
     });
+    expect(await readJson(path.join(fixture.stateDir, 'workspace-baseline.json'))).toMatchObject({
+      designSystemId: DESIGN_SYSTEM_ID,
+    });
     expect(await readJson(path.join(fixture.stateDir, 'current-published.json'))).toEqual({ revisionId: 'rev-001' });
     expect(metadata).toEqual(fixture.metadata);
   });
@@ -288,6 +298,7 @@ describe('design-system transactional state store', () => {
     });
     await writeFile(path.join(fixture.workspaceDir, 'DESIGN.md'), '# Keep mutated\n', 'utf8');
     await writeFile(path.join(fixture.stateDir, 'state.json'), '{"keep":"mutated"}\n', 'utf8');
+    await writeFile(path.join(fixture.stateDir, 'workspace-baseline.json'), '{"keep":"mutated-baseline"}\n', 'utf8');
     const mutatedWorkspace = await treeManifest(fixture.workspaceDir);
     const metadata: MetadataPair = {
       project: { id: 'ds-returning-ai', name: 'Keep mutated' },
@@ -305,6 +316,7 @@ describe('design-system transactional state store', () => {
 
     expect(await treeManifest(fixture.workspaceDir)).toEqual(mutatedWorkspace);
     expect(await readJson(path.join(fixture.stateDir, 'state.json'))).toEqual({ keep: 'mutated' });
+    expect(await readJson(path.join(fixture.stateDir, 'workspace-baseline.json'))).toEqual({ keep: 'mutated-baseline' });
   });
 
   it('rolls back a partially completed filesystem swap before metadata is touched', async () => {
