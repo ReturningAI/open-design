@@ -279,6 +279,7 @@ import {
 } from './design-systems/index.js';
 import { createDesignSystemGenerationJobStore } from './design-systems/generation-jobs.js';
 import { createDesignSystemServerServices } from './design-systems/server-services.js';
+import { withDesignSystemMutationLock } from './design-systems/state-store.js';
 import { prepareDesignTokenContractRebuild } from './design-systems/token-contract-rebuild.js';
 import { registerBrandRoutes } from './brand-routes.js';
 import {
@@ -496,6 +497,7 @@ import {
   resolveProjectFilePath,
   writeProjectFile,
   reconcileHtmlArtifactManifest,
+  withProjectDesignSystemMutationLock,
 } from './projects.js';
 import { validateArtifactManifestInput } from './artifacts/manifest.js';
 import { ArtifactPublicationBlockedError } from './artifacts/publication-guard.js';
@@ -872,6 +874,12 @@ fs.mkdirSync(CRITIQUE_ARTIFACTS_DIR, { recursive: true });
 const orbitService = new OrbitService(RUNTIME_DATA_DIR);
 const designSystemGenerationJobs = createDesignSystemGenerationJobStore({
   root: USER_DESIGN_SYSTEMS_DIR,
+  createDesignSystem: (root, input) => createUserDesignSystem(root, input, {
+    runtimeDataDir: RUNTIME_DATA_DIR,
+    ownership: 'daemon-created',
+  }),
+  withMutationLock: (designSystemId, operation) =>
+    withDesignSystemMutationLock(RUNTIME_DATA_DIR, designSystemId, operation),
 });
 let routineService = null;
 
@@ -1845,11 +1853,31 @@ function uniqueUploadFileName(uploadDir, safeName, reserved) {
 }
 
 function handleProjectUpload(req, res, next) {
-  projectUpload.array('files', 12)(req, res, (err) => {
-    if (err) {
-      return sendMulterError(res, err);
+  const metadata = projectMetadataLookup?.(req.params.id) ?? null;
+  void withProjectDesignSystemMutationLock(PROJECTS_DIR, metadata, () =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const release = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      res.once('finish', release);
+      res.once('close', release);
+      projectUpload.array('files', 12)(req, res, (err) => {
+        if (err) {
+          sendMulterError(res, err);
+          return;
+        }
+        next();
+      });
+    }),
+  ).catch((err) => {
+    if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+      sendApiError(res, 409, 'DESIGN_SYSTEM_BUSY', String(err.message || err));
+      return;
     }
-    next();
+    sendMulterError(res, err);
   });
 }
 

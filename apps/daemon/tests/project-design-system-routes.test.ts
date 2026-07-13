@@ -7,6 +7,7 @@ import { randomUUID } from 'node:crypto';
 import JSZip from 'jszip';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 
+import { acquireDesignSystemMutationLock } from '../src/design-systems/state-store.js';
 import { startServer } from '../src/server.js';
 
 describe('project design system route gates', () => {
@@ -157,6 +158,41 @@ describe('project design system route gates', () => {
 
     expect(reopenedBody.project.id).toBe(projectId);
     expect(reopenedBody.project.pendingPrompt).toBe(prompt);
+  });
+
+  it('returns a typed 409 and preserves bytes when an editor write races a design-system mutation', async () => {
+    const draft = await createUserDesignSystem('draft');
+    const workspaceResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(draft.id)}/workspace`,
+      { method: 'POST' },
+    );
+    expect(workspaceResp.status).toBe(201);
+    const workspaceBody = (await workspaceResp.json()) as { project: { id: string } };
+    const projectId = workspaceBody.project.id;
+    projectsToClean.push(projectId);
+    await writeProjectText(projectId, 'DESIGN.md', '# Before lock\n');
+
+    const runtimeDataDir = process.env.OD_DATA_DIR;
+    if (!runtimeDataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');
+    const release = acquireDesignSystemMutationLock(runtimeDataDir, draft.id);
+    try {
+      const response = await fetch(
+        `${baseUrl}/api/projects/${encodeURIComponent(projectId)}/files`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'DESIGN.md', content: '# During lock\n' }),
+        },
+      );
+
+      expect(response.status).toBe(409);
+      await expect(response.json()).resolves.toMatchObject({
+        error: { code: 'DESIGN_SYSTEM_BUSY' },
+      });
+      await expect(readProjectText(projectId, 'DESIGN.md')).resolves.toBe('# Before lock\n');
+    } finally {
+      release();
+    }
   });
 
   it('audits generated design-system package files from the project workspace', async () => {

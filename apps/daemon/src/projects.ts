@@ -33,6 +33,7 @@ import {
   SANDBOX_IMPORTED_PROJECT_UNAVAILABLE_MESSAGE,
 } from './sandbox-mode.js';
 import { isOrchestratorScratchWorkspace } from './workspace-contract.js';
+import { withDesignSystemMutationLock } from './design-systems/state-store.js';
 
 const FORBIDDEN_SEGMENT = /^$|^\.\.?$/;
 const RESERVED_PROJECT_FILE_SEGMENTS = new Set(['.file-versions', '.live-artifacts']);
@@ -93,6 +94,20 @@ function usesExternalProjectRoot(metadata?) {
   if (isOrchestratorScratchWorkspace(metadata)) return true;
   if (!isSandboxModeEnabled(process.env)) return true;
   return isSandboxImportedProjectRootAllowed(metadata.baseDir);
+}
+
+export function designSystemWorkspaceIdFromMetadata(metadata?) {
+  if (!metadata || typeof metadata !== 'object') return null;
+  if (metadata.importedFrom !== 'design-system') return null;
+  const id = typeof metadata.sourceFileName === 'string' ? metadata.sourceFileName.trim() : '';
+  return id.startsWith('user:') ? id : null;
+}
+
+export async function withProjectDesignSystemMutationLock(projectsRoot, metadata, operation) {
+  const designSystemId = designSystemWorkspaceIdFromMetadata(metadata);
+  if (!designSystemId) return operation();
+  const runtimeDataDir = path.dirname(path.resolve(projectsRoot));
+  return withDesignSystemMutationLock(runtimeDataDir, designSystemId, operation);
 }
 
 // Returns the folder a project's files live in. For git-linked projects
@@ -171,23 +186,25 @@ async function collectFolders(dir, relDir, out, shouldSkipDir?: (name: string) =
 }
 
 export async function createProjectFolder(projectsRoot, projectId, name, metadata?) {
-  const dir = await ensureProject(projectsRoot, projectId, metadata);
-  const safeName = sanitizePath(name);
-  const target = await resolveSafeReal(dir, safeName);
-  await mkdir(target, { recursive: true });
-  const st = await stat(target);
-  if (!st.isDirectory()) {
-    const err = new Error('target path is not a folder');
-    err.code = 'ENOTDIR';
-    throw err;
-  }
-  return {
-    name: safeName,
-    path: safeName,
-    type: 'dir',
-    size: 0,
-    mtime: st.mtimeMs,
-  };
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, async () => {
+    const dir = await ensureProject(projectsRoot, projectId, metadata);
+    const safeName = sanitizePath(name);
+    const target = await resolveSafeReal(dir, safeName);
+    await mkdir(target, { recursive: true });
+    const st = await stat(target);
+    if (!st.isDirectory()) {
+      const err = new Error('target path is not a folder');
+      err.code = 'ENOTDIR';
+      throw err;
+    }
+    return {
+      name: safeName,
+      path: safeName,
+      type: 'dir',
+      size: 0,
+      mtime: st.mtimeMs,
+    };
+  });
 }
 
 // Resolve (and create) a subdirectory under a project root, confined to the
@@ -196,35 +213,39 @@ export async function createProjectFolder(projectsRoot, projectId, name, metadat
 // upload route so attachments dropped/picked while viewing a folder land in
 // that folder instead of the project root.
 export async function ensureProjectSubdir(projectsRoot, projectId, subdir, metadata?) {
-  const dir = await ensureProject(projectsRoot, projectId, metadata);
-  const raw = typeof subdir === 'string' ? subdir.trim() : '';
-  if (!raw) return { absDir: dir, relDir: '' };
-  const relDir = sanitizePath(raw);
-  const target = await resolveSafeReal(dir, relDir);
-  await mkdir(target, { recursive: true });
-  return { absDir: target, relDir };
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, async () => {
+    const dir = await ensureProject(projectsRoot, projectId, metadata);
+    const raw = typeof subdir === 'string' ? subdir.trim() : '';
+    if (!raw) return { absDir: dir, relDir: '' };
+    const relDir = sanitizePath(raw);
+    const target = await resolveSafeReal(dir, relDir);
+    await mkdir(target, { recursive: true });
+    return { absDir: target, relDir };
+  });
 }
 
 // Recursively delete a folder (and everything under it) within the project
 // sandbox. Refuses to delete the project root itself. resolveSafeReal confines
 // the target to the project tree even across descendant symlinks.
 export async function deleteProjectFolder(projectsRoot, projectId, name, metadata?) {
-  const dir = resolveProjectDir(projectsRoot, projectId, metadata);
-  const safeName = sanitizePath(name);
-  const target = await resolveSafeReal(dir, safeName);
-  const dirReal = await realpath(dir).catch(() => dir);
-  if (target === dirReal) {
-    const err = new Error('cannot delete project root');
-    err.code = 'EINVAL';
-    throw err;
-  }
-  const st = await stat(target);
-  if (!st.isDirectory()) {
-    const err = new Error('target is not a folder');
-    err.code = 'ENOTDIR';
-    throw err;
-  }
-  await rm(target, { recursive: true, force: true });
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, async () => {
+    const dir = resolveProjectDir(projectsRoot, projectId, metadata);
+    const safeName = sanitizePath(name);
+    const target = await resolveSafeReal(dir, safeName);
+    const dirReal = await realpath(dir).catch(() => dir);
+    if (target === dirReal) {
+      const err = new Error('cannot delete project root');
+      err.code = 'EINVAL';
+      throw err;
+    }
+    const st = await stat(target);
+    if (!st.isDirectory()) {
+      const err = new Error('target is not a folder');
+      err.code = 'ENOTDIR';
+      throw err;
+    }
+    await rm(target, { recursive: true, force: true });
+  });
 }
 
 // Best-effort entry-file detector — looks for index.html at the root,
@@ -767,6 +788,25 @@ export async function writeProjectFile(
   { overwrite = true, artifactManifest = null } = {},
   metadata?,
 ) {
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    writeProjectFileUnlocked(
+      projectsRoot,
+      projectId,
+      name,
+      body,
+      { overwrite, artifactManifest },
+      metadata,
+    ));
+}
+
+async function writeProjectFileUnlocked(
+  projectsRoot,
+  projectId,
+  name,
+  body,
+  { overwrite = true, artifactManifest = null } = {},
+  metadata?,
+) {
   const dir = await ensureProject(projectsRoot, projectId, metadata);
   const safeName = sanitizePath(name);
   const target = await resolveSafeReal(dir, safeName);
@@ -864,6 +904,11 @@ function artifactManifestNameFor(name) {
 }
 
 export async function reconcileHtmlArtifactManifest(projectsRoot, projectId, name, metadata?) {
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    reconcileHtmlArtifactManifestUnlocked(projectsRoot, projectId, name, metadata));
+}
+
+async function reconcileHtmlArtifactManifestUnlocked(projectsRoot, projectId, name, metadata?) {
   const dir = resolveProjectDir(projectsRoot, projectId, metadata);
   const safeName = validateProjectPath(name);
   if (containsIgnoredProjectDirSegment(safeName)) return null;
@@ -944,12 +989,19 @@ function parseManifest(raw) {
 }
 
 export async function deleteProjectFile(projectsRoot, projectId, name, metadata?) {
-  const dir = resolveProjectDir(projectsRoot, projectId, metadata);
-  const file = await resolveSafeReal(dir, name);
-  await unlink(file);
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, async () => {
+    const dir = resolveProjectDir(projectsRoot, projectId, metadata);
+    const file = await resolveSafeReal(dir, name);
+    await unlink(file);
+  });
 }
 
 export async function renameProjectFile(projectsRoot, projectId, fromName, toName, metadata?) {
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    renameProjectFileUnlocked(projectsRoot, projectId, fromName, toName, metadata));
+}
+
+async function renameProjectFileUnlocked(projectsRoot, projectId, fromName, toName, metadata?) {
   const dir = resolveProjectDir(projectsRoot, projectId, metadata);
   const oldName = validateProjectPath(fromName);
   const newName = sanitizePath(toName);

@@ -70,6 +70,10 @@ type StoreOptions = {
   ) => Promise<DesignSystemRevision | null>;
   collectSourceContext?: (input: UserDesignSystemInput) => Promise<DesignSystemSourceContext>;
   listFiles?: (root: string, id: string) => Promise<Array<{ path: string }> | null>;
+  withMutationLock?: <T>(
+    designSystemId: string,
+    operation: () => Promise<T>,
+  ) => Promise<T>;
   delayMs?: number;
   idFactory?: () => string;
 };
@@ -121,6 +125,7 @@ export function createDesignSystemGenerationJobStore(options: StoreOptions) {
   const createRevision = options.createRevision ?? createUserDesignSystemRevision;
   const collectSourceContext = options.collectSourceContext ?? collectDesignSystemSourceContext;
   const listFiles = options.listFiles ?? listUserDesignSystemFiles;
+  const withMutationLock = options.withMutationLock ?? ((_designSystemId, operation) => operation());
   const delayMs = options.delayMs ?? 280;
   const idFactory = options.idFactory ?? randomUUID;
 
@@ -155,7 +160,7 @@ export function createDesignSystemGenerationJobStore(options: StoreOptions) {
       message: 'Queued revision',
     };
     jobs.set(job.id, job);
-    void runRevision(job, input);
+    void runLocked(job, input.designSystemId, () => runRevision(job, input));
     return snapshot(job);
   }
 
@@ -173,13 +178,25 @@ export function createDesignSystemGenerationJobStore(options: StoreOptions) {
       message: 'Queued token contract rebuild',
     };
     jobs.set(job.id, job);
-    void runTokenContractRebuild(job, input);
+    void runLocked(job, input.designSystemId, () => runTokenContractRebuild(job, input));
     return snapshot(job);
   }
 
   function get(id: string): DesignSystemGenerationJob | null {
     const job = jobs.get(id);
     return job ? snapshot(job) : null;
+  }
+
+  async function runLocked(
+    job: MutableJob,
+    designSystemId: string,
+    operation: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await withMutationLock(designSystemId, operation);
+    } catch (err) {
+      failJob(job, err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function run(job: MutableJob, input: UserDesignSystemInput): Promise<void> {

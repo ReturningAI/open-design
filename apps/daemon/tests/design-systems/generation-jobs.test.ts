@@ -189,6 +189,38 @@ describe('design system generation jobs', () => {
     expect(acceptedBody).toContain('## Revision Request: Visual Foundations');
   });
 
+  it('runs background revisions through the shared design-system mutation owner', async () => {
+    const lockedIds: string[] = [];
+    const store = createDesignSystemGenerationJobStore({
+      root,
+      delayMs: 0,
+      idFactory: () => 'revision-locked',
+      withMutationLock: async (designSystemId) => {
+        lockedIds.push(designSystemId);
+        const error = new Error(`design system ${designSystemId} is busy`) as Error & {
+          code?: string;
+        };
+        error.code = 'DESIGN_SYSTEM_BUSY';
+        throw error;
+      },
+      createRevision: async () => {
+        throw new Error('revision writer must not run without the mutation lock');
+      },
+    });
+
+    store.revise({
+      designSystemId: 'user:locked-product',
+      feedback: 'This must wait for the transaction owner.',
+    });
+
+    const done = await waitForJob(store, 'revision-locked');
+    expect(lockedIds).toEqual(['user:locked-product']);
+    expect(done).toMatchObject({
+      status: 'failed',
+      error: 'design system user:locked-product is busy',
+    });
+  });
+
   it('creates a review-gated token contract rebuild revision with file changes', async () => {
     const store = createDesignSystemGenerationJobStore({
       root,

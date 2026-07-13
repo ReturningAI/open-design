@@ -19,6 +19,7 @@ import type {
 } from '../design-systems/generation-jobs.js';
 import type { openDatabase } from '../db.js';
 import type { Project, ProjectFile } from '@open-design/contracts';
+import { withDesignSystemMutationLock } from '../design-systems/state-store.js';
 
 type DbHandle = ReturnType<typeof openDatabase>;
 
@@ -159,10 +160,14 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.post('/api/design-systems/:id/token-contract/rebuild-jobs', async (req, res) => {
     try {
-      const preparation = await prepareDesignTokenContractRebuild(
-        USER_DESIGN_SYSTEMS_DIR,
+      const preparation = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
         req.params.id,
-        { force: req.body?.force === true },
+        () => prepareDesignTokenContractRebuild(
+          USER_DESIGN_SYSTEMS_DIR,
+          req.params.id,
+          { force: req.body?.force === true },
+        ),
       );
       if (!preparation.decision.available) {
         return res.status(200).json({ decision: preparation.decision });
@@ -176,7 +181,10 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
         ...preparation.revision,
       });
       res.status(202).json({ decision: preparation.decision, job });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return res.status(409).json({ error: { code: 'DESIGN_SYSTEM_BUSY', message: err.message } });
+      }
       res.status(400).json({ error: String(err) });
     }
   });
@@ -202,17 +210,24 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
       if (status !== 'accepted' && status !== 'rejected') {
         return res.status(400).json({ error: 'status must be accepted or rejected' });
       }
-      const revision = await updateUserDesignSystemRevisionStatus(
-        USER_DESIGN_SYSTEMS_DIR,
+      const revision = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
         req.params.id,
-        req.params.revisionId,
-        status,
+        () => updateUserDesignSystemRevisionStatus(
+          USER_DESIGN_SYSTEMS_DIR,
+          req.params.id,
+          req.params.revisionId,
+          status,
+        ),
       );
       if (!revision) {
         return res.status(404).json({ error: 'design system revision not found' });
       }
       res.json({ revision });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return res.status(409).json({ error: { code: 'DESIGN_SYSTEM_BUSY', message: err.message } });
+      }
       res.status(400).json({ error: String(err) });
     }
   });
@@ -283,12 +298,19 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.post('/api/design-systems/:id/workspace', async (req, res) => {
     try {
-      const workspace = await ensureUserDesignSystemWorkspaceProject(db, req.params.id);
+      const workspace = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
+        req.params.id,
+        () => ensureUserDesignSystemWorkspaceProject(db, req.params.id),
+      );
       if (!workspace) {
         return res.status(404).json({ error: 'editable design system not found' });
       }
       res.status(201).json(workspace);
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return res.status(409).json({ error: { code: 'DESIGN_SYSTEM_BUSY', message: err.message } });
+      }
       res.status(400).json({ error: String(err) });
     }
   });
@@ -350,28 +372,42 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.patch('/api/design-systems/:id', async (req, res) => {
     try {
-      const updated = await updateUserDesignSystem(
-        USER_DESIGN_SYSTEMS_DIR,
+      const updated = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
         req.params.id,
-        req.body || {},
+        () => updateUserDesignSystem(
+          USER_DESIGN_SYSTEMS_DIR,
+          req.params.id,
+          req.body || {},
+        ),
       );
       if (!updated) {
         return res.status(404).json({ error: 'editable design system not found' });
       }
       res.json({ ...updated as object, designSystem: updated });
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return res.status(409).json({ error: { code: 'DESIGN_SYSTEM_BUSY', message: err.message } });
+      }
       res.status(400).json({ error: String(err) });
     }
   });
 
   app.delete('/api/design-systems/:id', async (req, res) => {
     try {
-      const ok = await deleteUserDesignSystem(USER_DESIGN_SYSTEMS_DIR, req.params.id);
+      const ok = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
+        req.params.id,
+        () => deleteUserDesignSystem(USER_DESIGN_SYSTEMS_DIR, req.params.id),
+      );
       if (!ok) {
         return res.status(404).json({ error: 'editable design system not found' });
       }
       res.status(204).end();
-    } catch (err) {
+    } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return res.status(409).json({ error: { code: 'DESIGN_SYSTEM_BUSY', message: err.message } });
+      }
       res.status(500).json({ error: String(err) });
     }
   });
