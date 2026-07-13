@@ -23,6 +23,7 @@ import {
   readDesignSystemAssets,
   readDesignSystemPackageInfo,
   readDesignSystemPullFile,
+  readDesignSystemStaticFile,
   resolveDesignSystemAssets,
 } from '../../src/design-systems/index.js';
 
@@ -276,6 +277,62 @@ describe('Design System Project manifest runtime consumption', () => {
     const assets = await readDesignSystemAssets(root, 'tokens-only-project');
     expect(assets.tokensCss).toBe(':root { --accent: #2F6FEB; }');
     expect(assets.fixtureHtml).toBeUndefined();
+  });
+
+  it('reads truthful custom token and kit paths and inventories declared static assets', async () => {
+    const root = fresh();
+    const dir = writeDesignSystemProject(root, 'returning-ai', {
+      manifest: {
+        schemaVersion: 'od-design-system-project/v1',
+        id: 'returning-ai',
+        name: 'ReturningAI',
+        category: 'Fintech',
+        source: { type: 'local', path: '/tmp/returning-ai' },
+        files: {
+          design: 'DESIGN.md',
+          tokens: 'colors_and_type.css',
+          components: 'ui_kits/app/index.html',
+          logo: 'assets/logo.svg',
+          index: 'index.html',
+        },
+        preview: {
+          dir: 'preview',
+          pages: [{ path: 'preview/components-buttons.html', role: 'components', title: 'Buttons' }],
+        },
+      },
+      components: null,
+    });
+    mkdirSync(path.join(dir, 'assets'), { recursive: true });
+    mkdirSync(path.join(dir, 'preview'), { recursive: true });
+    mkdirSync(path.join(dir, 'ui_kits', 'app'), { recursive: true });
+    writeFileSync(path.join(dir, 'colors_and_type.css'), ':root { --accent: #63fe13; }');
+    writeFileSync(path.join(dir, 'assets', 'logo.svg'), '<svg/>');
+    writeFileSync(path.join(dir, 'index.html'), '<main>Index</main>');
+    writeFileSync(path.join(dir, 'ui_kits', 'app', 'index.html'), '<main>Kit</main>');
+    writeFileSync(path.join(dir, 'preview', 'components-buttons.html'), '<main>Buttons</main>');
+
+    const assets = await readDesignSystemAssets(root, 'returning-ai');
+    expect(assets.tokensCss).toContain('--accent: #63fe13');
+    expect(assets.fixtureHtml).toContain('Kit');
+
+    const packageInfo = await readDesignSystemPackageInfo(root, 'returning-ai');
+    expect(packageInfo?.availableFiles).toEqual(expect.arrayContaining([
+      'assets/logo.svg',
+      'colors_and_type.css',
+      'index.html',
+      'preview/components-buttons.html',
+      'ui_kits/app/index.html',
+    ]));
+    for (const filePath of [
+      'assets/logo.svg',
+      'colors_and_type.css',
+      'index.html',
+      'preview/components-buttons.html',
+      'ui_kits/app/index.html',
+    ]) {
+      await expect(readDesignSystemStaticFile(root, 'returning-ai', filePath))
+        .resolves.toMatchObject({ path: filePath });
+    }
   });
 
   it('reads USAGE.md, committed component cache, and manifest pull index without loading rich files', async () => {

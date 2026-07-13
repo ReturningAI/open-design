@@ -342,6 +342,15 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
       if (!file) return res.status(404).type('text/plain').send('not found');
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Last-Modified', file.updatedAt);
+      if (file.contentType.startsWith('text/html')) {
+        return res.type(file.contentType).send(
+          rewriteDesignSystemShowcaseAssetUrls(
+            file.bytes.toString('utf8'),
+            req.params.id,
+            path.posix.dirname(requestedPath),
+          ),
+        );
+      }
       res.type(file.contentType).send(file.bytes);
     } catch (err) {
       res.status(500).type('text/plain').send(String(err));

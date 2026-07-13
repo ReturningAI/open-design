@@ -144,10 +144,13 @@ type DesignSystemProjectManifest = {
   description?: string;
   files: {
     design: 'DESIGN.md';
-    tokens: 'tokens.css';
-    designTokens?: 'design-tokens.json';
-    tailwind?: 'tailwind-v4.css';
-    components?: 'components.html';
+    tokens: string;
+    designTokens?: string;
+    tailwind?: string;
+    components?: string;
+    logo?: string;
+    index?: string;
+    brand?: string;
   };
   assetsDir?: 'assets';
   previewDir?: 'preview';
@@ -410,6 +413,9 @@ async function listAvailableDesignSystemPackageFiles(
   add(manifest.files.components);
   add(manifest.files.designTokens);
   add(manifest.files.tailwind);
+  add(manifest.files.logo);
+  add(manifest.files.index);
+  add(manifest.files.brand);
   add(manifest.usage);
   add(manifest.componentsManifest);
   for (const page of manifest.preview?.pages ?? []) add(page.path);
@@ -928,6 +934,9 @@ function buildDesignSystemPullIndex(
   add(manifest.sourceFiles?.snippets, 'source snippet index');
   add(manifest.files.designTokens, 'derived Design Tokens JSON');
   add(manifest.files.tailwind, 'derived Tailwind v4 theme CSS');
+  add(manifest.files.logo, 'primary logo');
+  add(manifest.files.index, 'package overview');
+  add(manifest.files.brand, 'finalized Brand contract');
 
   if (entries.length === 0) return undefined;
   return ['Additional design-system files declared by manifest.json:', ...entries].join('\n');
@@ -951,6 +960,9 @@ async function buildDesignSystemPullFileAllowlist(
   add(manifest.sourceFiles?.snippets);
   add(manifest.files.designTokens);
   add(manifest.files.tailwind);
+  add(manifest.files.logo);
+  add(manifest.files.index);
+  add(manifest.files.brand);
 
   if (manifest.assetsDir === 'assets') {
     await addFilesUnderDeclaredDir(brandRoot, 'assets', allowed);
@@ -995,6 +1007,9 @@ async function isAllowedDesignSystemStaticFile(
   add(manifest?.files.components ?? 'components.html');
   add(manifest?.files.designTokens);
   add(manifest?.files.tailwind);
+  add(manifest?.files.logo);
+  add(manifest?.files.index);
+  add(manifest?.files.brand);
   add(manifest?.usage ?? 'USAGE.md');
   add(manifest?.componentsManifest ?? 'components.manifest.json');
   for (const page of manifest?.preview?.pages ?? []) add(page.path);
@@ -3505,12 +3520,19 @@ function isProjectManifest(value: unknown, expectedId: string): value is DesignS
   const files = record.files;
   if (typeof files !== 'object' || files === null || Array.isArray(files)) return false;
   const fileRecord = files as Record<string, unknown>;
+  const optionalPath = (key: string): boolean =>
+    fileRecord[key] === undefined
+      || (typeof fileRecord[key] === 'string' && isSafeManifestPath(fileRecord[key]));
   return (
     fileRecord.design === 'DESIGN.md' &&
-    fileRecord.tokens === 'tokens.css' &&
-    (fileRecord.designTokens === undefined || fileRecord.designTokens === 'design-tokens.json') &&
-    (fileRecord.tailwind === undefined || fileRecord.tailwind === 'tailwind-v4.css') &&
-    (fileRecord.components === undefined || fileRecord.components === 'components.html')
+    typeof fileRecord.tokens === 'string' &&
+    isSafeManifestPath(fileRecord.tokens) &&
+    optionalPath('designTokens') &&
+    optionalPath('tailwind') &&
+    optionalPath('components') &&
+    optionalPath('logo') &&
+    optionalPath('index') &&
+    optionalPath('brand')
   );
 }
 

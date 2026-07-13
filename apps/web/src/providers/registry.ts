@@ -6,6 +6,9 @@ import type {
   ConnectorDetailResponse,
   ConnectorListResponse,
   ConnectorStatusResponse,
+  CreateDesignSystemBackupResponse,
+  DesignSystemBackupSummary,
+  DesignSystemStatusResponse,
   FigmaImportResult,
   ImportGitHubDesignSystemRequest,
   ImportGitHubDesignSystemResponse,
@@ -21,6 +24,10 @@ import type {
   ProjectFileVersionResponse,
   ProjectFileVersionsResponse,
   RestoreProjectFileVersionResponse,
+  RestoreDesignSystemResponse,
+  PublishDesignSystemResponse,
+  RefreshDesignSystemRequest,
+  RefreshDesignSystemResponse,
   SocialShareRequest,
   SocialShareResponse,
 } from '@open-design/contracts';
@@ -494,6 +501,95 @@ export async function fetchDesignSystem(id: string): Promise<DesignSystemDetail 
   } catch {
     return null;
   }
+}
+
+export async function fetchDesignSystemStatus(
+  id: string,
+): Promise<DesignSystemStatusResponse['status'] | null> {
+  try {
+    const resp = await fetch(
+      `/api/design-systems/${encodeURIComponent(id)}/status`,
+      { cache: 'no-store' },
+    );
+    if (!resp.ok) return null;
+    return ((await resp.json()) as DesignSystemStatusResponse).status ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchDesignSystemBackups(
+  id: string,
+): Promise<DesignSystemBackupSummary[]> {
+  try {
+    const resp = await fetch(
+      `/api/design-systems/${encodeURIComponent(id)}/backups`,
+      { cache: 'no-store' },
+    );
+    if (!resp.ok) return [];
+    const body = (await resp.json()) as { backups?: DesignSystemBackupSummary[] };
+    return body.backups ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function refreshDesignSystemDraft(
+  id: string,
+  request: RefreshDesignSystemRequest = {},
+): Promise<RefreshDesignSystemResponse | null> {
+  const resp = await fetch(`/api/design-systems/${encodeURIComponent(id)}/refresh`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  });
+  if (!resp.ok) {
+    const error = await readApiErrorBody(resp);
+    throw new Error(error.message);
+  }
+  return (await resp.json()) as RefreshDesignSystemResponse;
+}
+
+export async function publishDesignSystemDraft(
+  id: string,
+): Promise<PublishDesignSystemResponse | null> {
+  const resp = await fetch(`/api/design-systems/${encodeURIComponent(id)}/publish`, {
+    method: 'POST',
+  });
+  if (!resp.ok) {
+    const error = await readApiErrorBody(resp);
+    throw new Error(error.message);
+  }
+  return (await resp.json()) as PublishDesignSystemResponse;
+}
+
+export async function createDesignSystemBackup(
+  id: string,
+): Promise<CreateDesignSystemBackupResponse['backup'] | null> {
+  const resp = await fetch(`/api/design-systems/${encodeURIComponent(id)}/backups`, {
+    method: 'POST',
+  });
+  if (!resp.ok) {
+    const error = await readApiErrorBody(resp);
+    throw new Error(error.message);
+  }
+  return ((await resp.json()) as CreateDesignSystemBackupResponse).backup ?? null;
+}
+
+export async function restoreDesignSystemBackup(
+  id: string,
+  backupId: string,
+): Promise<RestoreDesignSystemResponse | null> {
+  const resp = await fetch(`/api/design-systems/${encodeURIComponent(id)}/restore`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ backupId, confirm: true }),
+  });
+  if (!resp.ok) {
+    const error = await readApiErrorBody(resp);
+    throw new Error(error.message);
+  }
+  return (await resp.json()) as RestoreDesignSystemResponse;
 }
 
 export async function fetchDesignSystemFiles(

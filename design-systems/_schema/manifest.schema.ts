@@ -64,16 +64,22 @@ export type DesignSystemProjectFiles = {
    * Canonical compiled token stylesheet. New project manifests require
    * it; legacy folders without a manifest may still be DESIGN.md-only.
    */
-  readonly tokens: "tokens.css";
+  readonly tokens: string;
   /** Optional Design Tokens JSON derived from the final TOKEN_SCHEMA contract. */
-  readonly designTokens?: "design-tokens.json";
+  readonly designTokens?: string;
   /** Optional Tailwind v4 @theme CSS derived from the final TOKEN_SCHEMA contract. */
-  readonly tailwind?: "tailwind-v4.css";
+  readonly tailwind?: string;
   /**
    * Optional standalone component fixture. First-class in the contract,
    * but optional for MVP imports and prose-only brands.
    */
-  readonly components?: "components.html";
+  readonly components?: string;
+  /** Optional primary brand mark shown in the Design Systems detail view. */
+  readonly logo?: string;
+  /** Optional package overview or entry page. */
+  readonly index?: string;
+  /** Optional finalized Brand contract. Omit when the package is DESIGN.md-led. */
+  readonly brand?: string;
 };
 
 export type DesignSystemProjectImportMode = "normalized" | "hybrid" | "verbatim";
@@ -169,7 +175,16 @@ const ALLOWED_SOURCE_KEYS: Record<DesignSystemProjectSource["type"], ReadonlySet
   shadcn: new Set(["type", "reference", "registryUrl", "item", "homepage", "importedAt"]),
 };
 
-const ALLOWED_FILES_KEYS = new Set(["design", "tokens", "designTokens", "tailwind", "components"]);
+const ALLOWED_FILES_KEYS = new Set([
+  "design",
+  "tokens",
+  "designTokens",
+  "tailwind",
+  "components",
+  "logo",
+  "index",
+  "brand",
+]);
 const ALLOWED_CRAFT_KEYS = new Set(["applies", "suggested", "exemptions"]);
 const ALLOWED_FONT_KEYS = new Set(["family", "file", "weight", "style"]);
 const ALLOWED_PREVIEW_KEYS = new Set(["dir", "pages"]);
@@ -277,16 +292,19 @@ function validateFiles(errors: string[], value: unknown): void {
 
   rejectUnknownKeys(errors, "$.files", value, ALLOWED_FILES_KEYS);
   expectLiteral(errors, "$.files.design", value.design, "DESIGN.md");
-  expectLiteral(errors, "$.files.tokens", value.tokens, "tokens.css");
+  expectSafeRelativePath(errors, "$.files.tokens", value.tokens);
   if (value.designTokens !== undefined) {
-    expectLiteral(errors, "$.files.designTokens", value.designTokens, "design-tokens.json");
+    expectSafeRelativePath(errors, "$.files.designTokens", value.designTokens);
   }
   if (value.tailwind !== undefined) {
-    expectLiteral(errors, "$.files.tailwind", value.tailwind, "tailwind-v4.css");
+    expectSafeRelativePath(errors, "$.files.tailwind", value.tailwind);
   }
   if (value.components !== undefined) {
-    expectLiteral(errors, "$.files.components", value.components, "components.html");
+    expectSafeRelativePath(errors, "$.files.components", value.components);
   }
+  if (value.logo !== undefined) expectSafeRelativePath(errors, "$.files.logo", value.logo);
+  if (value.index !== undefined) expectSafeRelativePath(errors, "$.files.index", value.index);
+  if (value.brand !== undefined) expectSafeRelativePath(errors, "$.files.brand", value.brand);
 }
 
 function validateImportMode(errors: string[], value: unknown): void {

@@ -2,10 +2,21 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DesignSystemSummary } from '@open-design/contracts';
+import type { DesignSystemOperationalStatus, DesignSystemSummary } from '@open-design/contracts';
 
 import { DesignSystemsTab } from '../../src/components/DesignSystemsTab';
-import { fetchDesignSystem, updateDesignSystemDraft } from '../../src/providers/registry';
+import {
+  createDesignSystemBackup,
+  fetchDesignSystem,
+  fetchDesignSystemBackups,
+  fetchDesignSystemStatus,
+  fetchProjectFiles,
+  fetchProjectFileText,
+  publishDesignSystemDraft,
+  refreshDesignSystemDraft,
+  restoreDesignSystemBackup,
+  updateDesignSystemDraft,
+} from '../../src/providers/registry';
 
 const exportMocks = vi.hoisted(() => ({
   downloadDesignSystemArchive: vi.fn(async () => true),
@@ -26,6 +37,14 @@ vi.mock('../../src/providers/registry', async () => {
       body: `# ${id}\n\n## Colors\n- Primary #111111`,
     })),
     updateDesignSystemDraft: vi.fn(async () => null),
+    fetchDesignSystemStatus: vi.fn(async () => null),
+    fetchDesignSystemBackups: vi.fn(async () => []),
+    fetchProjectFiles: vi.fn(async () => []),
+    fetchProjectFileText: vi.fn(async () => null),
+    refreshDesignSystemDraft: vi.fn(async () => null),
+    publishDesignSystemDraft: vi.fn(async () => null),
+    createDesignSystemBackup: vi.fn(async () => null),
+    restoreDesignSystemBackup: vi.fn(async () => null),
     deleteDesignSystemDraft: vi.fn(async () => true),
   };
 });
@@ -38,6 +57,14 @@ afterEach(() => {
   exportMocks.downloadDesignSystemArchive.mockResolvedValue(true);
   exportMocks.downloadProjectArchive.mockReset();
   exportMocks.downloadProjectArchive.mockResolvedValue(false);
+  vi.mocked(fetchDesignSystemStatus).mockResolvedValue(null);
+  vi.mocked(fetchDesignSystemBackups).mockResolvedValue([]);
+  vi.mocked(fetchProjectFiles).mockResolvedValue([]);
+  vi.mocked(fetchProjectFileText).mockResolvedValue(null);
+  vi.mocked(refreshDesignSystemDraft).mockResolvedValue(null);
+  vi.mocked(publishDesignSystemDraft).mockResolvedValue(null);
+  vi.mocked(createDesignSystemBackup).mockResolvedValue(null);
+  vi.mocked(restoreDesignSystemBackup).mockResolvedValue(null);
   vi.restoreAllMocks();
 });
 
@@ -75,7 +102,93 @@ function openOfficialPresets() {
   fireEvent.click(screen.getByRole('tab', { name: 'Official presets' }));
 }
 
+function lifecycleStatus(
+  status: DesignSystemOperationalStatus['sync']['status'],
+  options: {
+    conflicts?: string[];
+    published?: DesignSystemOperationalStatus['published'];
+  } = {},
+): DesignSystemOperationalStatus {
+  return {
+    designSystemId: 'user:acme',
+    ownership: {
+      ownership: 'external-local',
+      migrationStatus: 'registered',
+      readOnly: true,
+      sourceKind: 'external-local',
+      locatorFingerprint: 'f'.repeat(64),
+    },
+    migration: {
+      status: 'not-required',
+      migratedAt: '2026-07-14T00:00:00.000Z',
+    },
+    sync: {
+      status,
+      conflicts: options.conflicts ?? [],
+      files: (options.conflicts ?? []).map((filePath) => ({
+        path: filePath,
+        classification: 'diverged',
+        action: 'preserve',
+      })),
+      sourceDigest: 'a'.repeat(64),
+      workspaceDigest: 'b'.repeat(64),
+      baselineDigest: 'c'.repeat(64),
+    },
+    draftProjectId: 'ds-acme',
+    draftPackageDigest: 'b'.repeat(64),
+    sourcePackageDigest: 'a'.repeat(64),
+    published: options.published ?? null,
+  };
+}
+
 describe('DesignSystemsTab', () => {
+  it('uses a manifest-declared row logo without probing an absent brand contract', async () => {
+    vi.mocked(fetchProjectFiles).mockResolvedValueOnce([
+      { name: 'manifest.json', size: 100, mtime: 1, kind: 'code', mime: 'application/json' },
+      { name: 'assets/logo.svg', size: 100, mtime: 1, kind: 'image', mime: 'image/svg+xml' },
+    ]);
+    vi.mocked(fetchProjectFileText).mockImplementation(async (_projectId, name) => (
+      name === 'manifest.json'
+        ? JSON.stringify({ files: { logo: 'assets/logo.svg' } })
+        : null
+    ));
+    vi.mocked(fetchDesignSystem).mockResolvedValueOnce({
+      id: 'user:acme',
+      title: 'Acme Design System',
+      summary: 'Internal product system.',
+      category: 'Custom',
+      body: '# Acme Design System',
+      projectId: 'ds-acme',
+      packageInfo: {
+        manifest: {
+          schemaVersion: 'od-design-system-project/v1',
+          id: 'acme',
+          name: 'Acme Design System',
+          category: 'Custom',
+          files: { design: 'DESIGN.md', tokens: 'tokens.css', logo: 'assets/logo.svg' },
+        },
+        availableFiles: ['DESIGN.md', 'tokens.css', 'assets/logo.svg'],
+      },
+    });
+    render(
+      <DesignSystemsTab
+        systems={[{ ...systems[0]!, projectId: 'ds-acme' }]}
+        selectedId={null}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+      />,
+    );
+
+    const logo = await waitFor(() => {
+      const element = screen.getByTestId('design-systems-list').querySelector('img');
+      expect(element).not.toBeNull();
+      return element!;
+    });
+    expect(logo.getAttribute('src')).toBe('/api/projects/ds-acme/raw/assets/logo.svg');
+    expect(vi.mocked(fetchProjectFileText).mock.calls.some(([, name]) => name === 'brand.json')).toBe(false);
+  });
+
   it('renders structured list and preview skeletons while design systems load', () => {
     const { container } = render(
       <DesignSystemsTab
@@ -305,6 +418,144 @@ describe('DesignSystemsTab', () => {
     resolveDownload(true);
 
     await waitFor(() => expect(screen.getByText('Done')).toBeTruthy());
+  });
+
+  it.each([
+    ['source-ahead', 'Package update available'],
+    ['clean', 'Draft matches package'],
+    ['workspace-ahead', 'Unpublished draft changes'],
+  ] as const)('renders the %s package-to-draft lifecycle state', async (syncState, label) => {
+    vi.mocked(fetchDesignSystemStatus).mockResolvedValueOnce(lifecycleStatus(syncState));
+    render(
+      <DesignSystemsTab
+        systems={systems}
+        selectedId={null}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+      />,
+    );
+
+    const lifecycle = await screen.findByTestId('design-system-lifecycle');
+    expect(within(lifecycle).getByText(label)).toBeTruthy();
+    expect(within(lifecycle).getByText('External package')).toBeTruthy();
+    expect(within(lifecycle).getByText('Read-only source')).toBeTruthy();
+    expect(within(lifecycle).getByText('Draft workspace')).toBeTruthy();
+    expect(within(lifecycle).getByText('Not published')).toBeTruthy();
+    expect(within(lifecycle).getByText('aaaaaaaaaaaa')).toBeTruthy();
+    expect(within(lifecycle).getByText('bbbbbbbbbbbb')).toBeTruthy();
+  });
+
+  it('shows exact divergence and requires confirmation before conflict replacement', async () => {
+    vi.mocked(fetchDesignSystemStatus).mockResolvedValue(
+      lifecycleStatus('diverged', { conflicts: ['DESIGN.md', 'tokens.css'] }),
+    );
+    vi.mocked(refreshDesignSystemDraft).mockResolvedValue({
+      applied: true,
+      status: lifecycleStatus('clean'),
+    });
+    render(
+      <DesignSystemsTab
+        systems={systems}
+        selectedId={null}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+      />,
+    );
+
+    const lifecycle = await screen.findByTestId('design-system-lifecycle');
+    expect(within(lifecycle).getByText('Draft and package conflict')).toBeTruthy();
+    expect(within(lifecycle).getByText('DESIGN.md')).toBeTruthy();
+    expect(within(lifecycle).getByText('tokens.css')).toBeTruthy();
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Replace conflicts' }));
+    expect(within(lifecycle).getByText(/A verified backup will be created first/)).toBeTruthy();
+    expect(refreshDesignSystemDraft).not.toHaveBeenCalled();
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Confirm replacement' }));
+    await waitFor(() => expect(refreshDesignSystemDraft).toHaveBeenCalledWith('user:acme', {
+      apply: true,
+      replaceConflicts: true,
+    }));
+  });
+
+  it('shows the published revision and publishes workspace-ahead bytes explicitly', async () => {
+    const published = {
+      revisionId: 'revision-one',
+      status: 'published' as const,
+      publishedPackageDigest: 'd'.repeat(64),
+      promptContextDigest: 'e'.repeat(64),
+      createdAt: '2026-07-14T01:00:00.000Z',
+    };
+    const currentPublished = {
+      ...published,
+      revisionId: 'revision-two',
+      publishedPackageDigest: 'b'.repeat(64),
+    };
+    vi.mocked(fetchDesignSystemStatus)
+      .mockResolvedValueOnce(lifecycleStatus('workspace-ahead', { published }))
+      .mockResolvedValue(lifecycleStatus('workspace-ahead', { published: currentPublished }));
+    vi.mocked(publishDesignSystemDraft).mockResolvedValue({
+      published: { ...currentPublished, backupId: 'backup-publish' },
+      sync: lifecycleStatus('workspace-ahead').sync,
+      status: lifecycleStatus('workspace-ahead', { published: currentPublished }),
+    });
+    const onSystemsRefresh = vi.fn();
+    render(
+      <DesignSystemsTab
+        systems={[{ ...systems[0]!, status: 'published' }]}
+        selectedId={null}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+        onSystemsRefresh={onSystemsRefresh}
+      />,
+    );
+
+    const lifecycle = await screen.findByTestId('design-system-lifecycle');
+    expect(within(lifecycle).getByText('revision-one')).toBeTruthy();
+    expect(within(lifecycle).getByText('dddddddddddd')).toBeTruthy();
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Publish draft' }));
+    await waitFor(() => expect(publishDesignSystemDraft).toHaveBeenCalledWith('user:acme'));
+    await waitFor(() => expect(within(lifecycle).getByText('Published draft differs from package')).toBeTruthy());
+    expect(within(lifecycle).getByText('revision-two')).toBeTruthy();
+    expect(within(lifecycle).queryByRole('button', { name: 'Publish draft' })).toBeNull();
+    expect(onSystemsRefresh).toHaveBeenCalled();
+  });
+
+  it('surfaces backup failure and requires explicit restore confirmation', async () => {
+    vi.mocked(fetchDesignSystemStatus).mockResolvedValue(lifecycleStatus('clean'));
+    vi.mocked(fetchDesignSystemBackups).mockResolvedValue([{
+      id: 'backup-one',
+      createdAt: '2026-07-14T00:00:00.000Z',
+      verified: true,
+      manifest: {},
+    }]);
+    vi.mocked(createDesignSystemBackup).mockRejectedValueOnce(new Error('disk unavailable'));
+    vi.mocked(restoreDesignSystemBackup).mockResolvedValue({
+      restored: { backupId: 'backup-one', restored: true, verified: true },
+      status: lifecycleStatus('clean'),
+    });
+    render(
+      <DesignSystemsTab
+        systems={systems}
+        selectedId={null}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+      />,
+    );
+
+    const lifecycle = await screen.findByTestId('design-system-lifecycle');
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Create backup' }));
+    expect(await within(lifecycle).findByText(/Backup failed: disk unavailable/)).toBeTruthy();
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Restore backup-one' }));
+    expect(within(lifecycle).getByText(/Restore replaces the current draft and publication pointer/)).toBeTruthy();
+    expect(restoreDesignSystemBackup).not.toHaveBeenCalled();
+    fireEvent.click(within(lifecycle).getByRole('button', { name: 'Confirm restore' }));
+    await waitFor(() => expect(restoreDesignSystemBackup).toHaveBeenCalledWith(
+      'user:acme',
+      'backup-one',
+    ));
   });
 });
 

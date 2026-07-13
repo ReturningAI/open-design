@@ -322,6 +322,9 @@ export interface DesignSystemPackageInfo {
       designTokens?: string;
       tailwind?: string;
       components?: string;
+      logo?: string;
+      index?: string;
+      brand?: string;
     };
     usage?: string;
     componentsManifest?: string;

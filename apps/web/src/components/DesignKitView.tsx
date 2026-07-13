@@ -145,6 +145,7 @@ interface BrandFontManifestFile {
 export function useBrandFonts(
   projectId: string | undefined,
   fonts: { googleFontsUrl?: string }[],
+  fontManifestPath: string | null = 'fonts/manifest.json',
 ): void {
   const googleUrls = useMemo(() => {
     const urls = fonts
@@ -167,12 +168,12 @@ export function useBrandFonts(
   }, [googleUrls]);
 
   useEffect(() => {
-    if (!projectId) return;
+    if (!projectId || !fontManifestPath) return;
     let cancelled = false;
     let styleEl: HTMLStyleElement | null = null;
     void (async () => {
       try {
-        const resp = await fetch(projectRawUrl(projectId, 'fonts/manifest.json'), {
+        const resp = await fetch(projectRawUrl(projectId, fontManifestPath), {
           cache: 'no-store',
         });
         if (!resp.ok) return;
@@ -205,7 +206,7 @@ export function useBrandFonts(
       cancelled = true;
       if (styleEl) styleEl.remove();
     };
-  }, [projectId]);
+  }, [fontManifestPath, projectId]);
 }
 
 interface BrandTokenSubset {
@@ -358,7 +359,7 @@ function DesignKitViewInner({
   const stickyHeaderRef = useRef<HTMLElement | null>(null);
   const logoSectionRef = useRef<HTMLElement | null>(null);
 
-  useBrandFonts(kit.projectId, kit.fonts);
+  useBrandFonts(kit.projectId, kit.fonts, kit.fontManifestPath);
 
   const logoCandidates = useMemo(
     () =>

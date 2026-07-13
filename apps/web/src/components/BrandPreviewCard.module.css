@@ -1419,6 +1419,29 @@
 }
 
 @media (max-width: 720px) {
+  .previewInner {
+    gap: 16px;
+    padding: 20px 8px 36px;
+  }
+
+  .section {
+    padding: 12px 8px;
+  }
+
+  .dsBar {
+    align-items: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .dsCap {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .dsFrame {
+    height: 640px;
+  }
+
   .lightbox {
     padding: 24px;
   }

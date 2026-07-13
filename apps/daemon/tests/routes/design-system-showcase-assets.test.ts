@@ -95,6 +95,26 @@ describe('design-system showcase route', () => {
     expect(html).not.toContain('bento synthetic');
   });
 
+  it('rewrites relative assets when the package kit is opened through the static route', async () => {
+    const app = express();
+    registerRoutes(
+      app,
+      [
+        '<!doctype html>',
+        '<link rel="stylesheet" href="../tokens.css">',
+        '<script src="./components/App.jsx"></script>',
+      ].join(''),
+    );
+    const baseUrl = await listen(app);
+
+    const res = await fetch(`${baseUrl}/api/design-systems/bento/static?path=system%2Fkit.html`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('/api/design-systems/bento/static?path=tokens.css');
+    expect(html).toContain('/api/design-systems/bento/static?path=system%2Fcomponents%2FApp.jsx');
+  });
+
   it('keeps the generated showcase fallback when no packaged kit exists', async () => {
     const app = express();
     registerRoutes(app, null);
