@@ -35,6 +35,7 @@ import {
   updateUserDesignSystem,
   type UserDesignSystemInput,
 } from '../design-systems/index.js';
+import { registerDesignSystemOwnership } from '../design-systems/state-store.js';
 import {
   deleteProject as deleteDbProject,
   getProject,
@@ -351,7 +352,11 @@ export async function startBrandExtraction(
           sourceUrls: [url],
           sourceNotes: `Extracting from ${url}`,
         },
-      });
+      }, opts.dataDir ? {
+        runtimeDataDir: opts.dataDir,
+        ownership: 'brand-owned',
+        draftProjectId: projectId,
+      } : undefined);
       draftDesignSystemId = draft.id;
       meta.designSystemId = draft.id;
       patchMeta(brandsRoot, id, { designSystemId: draft.id });
@@ -1446,6 +1451,14 @@ async function finalizeBrandCore(opts: FinalizeBrandCoreOptions): Promise<BrandF
   });
   throwIfProgrammaticExtractionNotCurrent(opts);
   const designSystemId = summary.id;
+  if (opts.dataDir) {
+    await registerDesignSystemOwnership({
+      runtimeDataDir: opts.dataDir,
+      designSystemId,
+      ownership: 'brand-owned',
+      draftProjectId: projectId,
+    });
+  }
   syncBrandSystemToUserDesignSystem(userDesignSystemsRoot, designSystemId, brandsRoot, id, body);
   throwIfProgrammaticExtractionNotCurrent(opts);
 

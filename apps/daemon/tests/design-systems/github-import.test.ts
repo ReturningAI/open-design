@@ -7,6 +7,7 @@ import {
   importGitHubDesignSystemProject,
   parseGitHubRepoUrl,
 } from '../../src/design-systems/github-import.js';
+import { readDesignSystemOwnership } from '../../src/design-systems/state-store.js';
 
 describe('parseGitHubRepoUrl', () => {
   it('normalizes public GitHub repository URLs to clone URLs', () => {
@@ -92,6 +93,7 @@ exit 1
   });
 
   it('clones a public GitHub URL and imports through the local project format', async () => {
+    const runtimeDataDir = path.join(tempRoot, 'runtime');
     const result = await importGitHubDesignSystemProject(
       'https://github.com/acme/design-kit',
       tmpRoot,
@@ -101,6 +103,7 @@ exit 1
         now: new Date('2026-05-18T10:00:00.000Z'),
         importMode: 'normalized',
         craftApplies: ['color'],
+        runtimeDataDir,
       },
     );
 
@@ -143,5 +146,9 @@ exit 1
     expect(fs.existsSync(path.join(result.dir, 'source', 'token-contract.report.json'))).toBe(true);
     expect(fs.existsSync(path.join(result.dir, 'preview', 'app.html'))).toBe(true);
     expect(fs.existsSync(path.join(result.dir, 'source', 'snippets', 'card.tsx'))).toBe(true);
+    await expect(readDesignSystemOwnership(runtimeDataDir, 'user:github-design-kit')).resolves.toMatchObject({
+      ownership: 'external-github',
+      source: { canonicalLocator: 'https://github.com/acme/design-kit' },
+    });
   });
 });

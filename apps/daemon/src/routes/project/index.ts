@@ -1872,6 +1872,10 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
             notes: sourceNotes,
             sourceNotes,
           },
+        }, {
+          runtimeDataDir: ctx.paths.RUNTIME_DATA_DIR,
+          ownership: 'daemon-created',
+          draftProjectId: targetProjectId,
         });
         createdDesignSystemId = designSystem.id;
 

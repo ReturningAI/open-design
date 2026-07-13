@@ -8,6 +8,7 @@ import type {
   DesignSystemPackageInfo,
   DesignSystemRevision,
   DesignSystemSummary,
+  CreateUserDesignSystemOwnership,
   UserDesignSystemInput,
 } from '../design-systems/index.js';
 import type { DesignTokenContractRebuildPreparation } from '../design-systems/token-contract-rebuild.js';
@@ -38,7 +39,11 @@ export interface RegisterDesignSystemRoutesDeps extends RouteDeps<'db' | 'paths'
       root: string,
       id: string,
     ) => Promise<{ buffer: Buffer; baseName: string; title: string } | null>;
-    createUserDesignSystem: (root: string, input: UserDesignSystemInput) => Promise<DesignSystemSummary>;
+    createUserDesignSystem: (
+      root: string,
+      input: UserDesignSystemInput,
+      ownershipRegistration?: CreateUserDesignSystemOwnership,
+    ) => Promise<DesignSystemSummary>;
     deleteUserDesignSystem: (root: string, id: string) => Promise<boolean>;
     ensureUserDesignSystemWorkspaceProject: (db: DbHandle, id: string) => Promise<DesignSystemWorkspaceProject | null>;
     listAllDesignSystems: () => Promise<AvailableDesignSystemSummary[]>;
@@ -80,7 +85,7 @@ function sanitizeArchiveFilename(raw: string): string {
 
 export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSystemRoutesDeps) {
   const { db } = ctx;
-  const { CRAFT_DIR, USER_DESIGN_SYSTEMS_DIR } = ctx.paths;
+  const { CRAFT_DIR, RUNTIME_DATA_DIR, USER_DESIGN_SYSTEMS_DIR } = ctx.paths;
   const {
     buildUserDesignSystemArchive,
     createUserDesignSystem,
@@ -104,7 +109,11 @@ export function registerDesignSystemRoutes(app: Express, ctx: RegisterDesignSyst
 
   app.post('/api/design-systems', async (req, res) => {
     try {
-      const created = await createUserDesignSystem(USER_DESIGN_SYSTEMS_DIR, req.body || {});
+      const created = await createUserDesignSystem(
+        USER_DESIGN_SYSTEMS_DIR,
+        req.body || {},
+        { runtimeDataDir: RUNTIME_DATA_DIR, ownership: 'daemon-created' },
+      );
       res.status(201).json({ ...created as object, designSystem: created });
     } catch (err) {
       res.status(400).json({ error: String(err) });

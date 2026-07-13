@@ -10,6 +10,7 @@ import {
   wrapShadcnColorValue,
   type ShadcnFetch,
 } from '../../src/design-systems/shadcn-import.js';
+import { readDesignSystemOwnership } from '../../src/design-systems/state-store.js';
 
 // A minimal fetch stub: serve a fixed map of URL -> value, 404 otherwise.
 // Object values are returned as JSON (registry documents); string values are
@@ -160,6 +161,7 @@ describe('importShadcnDesignSystemProject', () => {
   });
 
   it('imports a direct registry-item URL, preserving theme colors and shadcn provenance', async () => {
+    const runtimeDataDir = path.join(tempRoot, 'runtime');
     const url = 'https://example.com/r/theme-test.json';
     const item = {
       $schema: 'https://ui.shadcn.com/schema/registry-item.json',
@@ -182,6 +184,7 @@ describe('importShadcnDesignSystemProject', () => {
     const result = await importShadcnDesignSystemProject(url, tmpRoot, userDesignSystemsRoot, {
       fetchImpl: fetchStub({ [url]: item }),
       now: new Date('2026-06-02T00:00:00.000Z'),
+      runtimeDataDir,
     });
 
     expect(result.id).toBe('theme-test');
@@ -208,6 +211,9 @@ describe('importShadcnDesignSystemProject', () => {
 
     const design = fs.readFileSync(path.join(result.dir, 'DESIGN.md'), 'utf8');
     expect(design).toContain('A test shadcn theme.');
+    await expect(readDesignSystemOwnership(runtimeDataDir, 'user:theme-test')).resolves.toMatchObject({
+      ownership: 'daemon-created',
+    });
   });
 
   it('resolves the "<owner>/<repo>/<item>" shorthand against registry.json on the default branch', async () => {

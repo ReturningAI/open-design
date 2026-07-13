@@ -22,6 +22,10 @@ import {
 
 import { parseFrontmatter } from './frontmatter.js';
 import type { FrontmatterObject, FrontmatterValue } from './frontmatter.js';
+import {
+  registerDesignSystemOwnership,
+  type DesignSystemOwnership,
+} from './state-store.js';
 import { extractSwiftColors } from './swift-colors.js';
 
 export type DesignSystemSurface = 'web' | 'image' | 'video' | 'audio';
@@ -248,6 +252,12 @@ export type UserDesignSystemInput = {
   body?: string;
   sourceNotes?: string;
   provenance?: DesignSystemProvenance;
+};
+
+export type CreateUserDesignSystemOwnership = {
+  runtimeDataDir: string;
+  ownership: Extract<DesignSystemOwnership, 'daemon-created' | 'brand-owned'>;
+  draftProjectId?: string;
 };
 
 export type UserDesignSystemRevisionInput = {
@@ -1154,6 +1164,7 @@ async function readManifestJsonOptional(
 export async function createUserDesignSystem(
   root: string,
   input: UserDesignSystemInput,
+  ownershipRegistration?: CreateUserDesignSystemOwnership,
 ): Promise<DesignSystemSummary> {
   const title = normalizeTitle(input.title);
   const { dirId, dir } = await reserveUniqueSlugDirectory(root, slugify(title));
@@ -1201,7 +1212,18 @@ export async function createUserDesignSystem(
       isEditable: true,
       defaultStatus: 'draft',
     });
-    return listed.find((s) => s.id === `user:${dirId}`)!;
+    const created = listed.find((s) => s.id === `user:${dirId}`)!;
+    if (ownershipRegistration) {
+      await registerDesignSystemOwnership({
+        runtimeDataDir: ownershipRegistration.runtimeDataDir,
+        designSystemId: created.id,
+        ownership: ownershipRegistration.ownership,
+        ...(ownershipRegistration.draftProjectId
+          ? { draftProjectId: ownershipRegistration.draftProjectId }
+          : {}),
+      });
+    }
+    return created;
   } catch (err) {
     if (createdDir) await rm(dir, { recursive: true, force: true });
     throw err;
