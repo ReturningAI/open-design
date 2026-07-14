@@ -320,7 +320,14 @@ function shouldExclude(relativePath: string, name: string, kind: 'source' | 'wor
   if (name === '.DS_Store' || isEditorTemporaryName(name)) return true;
   if (segments.length === 1 && name === 'metadata.json') return true;
   if (segments[0] === 'revisions') return true;
-  if (kind === 'workspace' && (segments[0] === '.file-versions' || segments[0] === '.live-artifacts')) return true;
+  if (
+    kind === 'workspace'
+    && (
+      segments[0] === '.file-versions'
+      || segments[0] === '.live-artifacts'
+      || segments[0] === '.od-skills'
+    )
+  ) return true;
   return false;
 }
 

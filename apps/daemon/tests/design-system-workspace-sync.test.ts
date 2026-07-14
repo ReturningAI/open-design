@@ -307,6 +307,48 @@ describe('design-system package-to-draft apply', () => {
     ).resolves.toBe('{"open":true}\n');
   });
 
+  it('excludes daemon-owned skill staging while preserving real workspace edits', async () => {
+    const setup = await fixture('od-workspace-sync-skills-');
+    roots.push(setup.root);
+    await writeFile(path.join(setup.sourceDir, 'DESIGN.md'), '# Initial\n', 'utf8');
+    await applyDesignSystemWorkspaceSync({
+      ...setup,
+      designSystemId: DESIGN_SYSTEM_ID,
+      backupId: 'backup-skills-initial',
+    });
+    const clean = await inspectDesignSystemWorkspaceSync({
+      ...setup,
+      designSystemId: DESIGN_SYSTEM_ID,
+    });
+
+    await mkdir(path.join(setup.workspaceDir, '.od-skills', 'foo'), { recursive: true });
+    await writeFile(
+      path.join(setup.workspaceDir, '.od-skills', 'foo', 'SKILL.md'),
+      '# Daemon-managed skill\n',
+      'utf8',
+    );
+    await writeFile(path.join(setup.workspaceDir, 'user-note.txt'), 'keep this edit\n', 'utf8');
+
+    const edited = await inspectDesignSystemWorkspaceSync({
+      ...setup,
+      designSystemId: DESIGN_SYSTEM_ID,
+    });
+    expect(edited.status).toBe('workspace-ahead');
+    expect(edited.files.some((file) => file.path.startsWith('.od-skills/'))).toBe(false);
+    expect(edited.files.find((file) => file.path === 'user-note.txt')).toMatchObject({
+      classification: 'workspace-ahead',
+      action: 'preserve',
+    });
+
+    await rm(path.join(setup.workspaceDir, 'user-note.txt'));
+    const restored = await inspectDesignSystemWorkspaceSync({
+      ...setup,
+      designSystemId: DESIGN_SYSTEM_ID,
+    });
+    expect(restored.status).toBe('clean');
+    expect(restored.workspaceDigest).toBe(clean.workspaceDigest);
+  });
+
   it('rejects source and draft symlink escapes before backup or writes', async () => {
     for (const side of ['source', 'workspace'] as const) {
       const setup = await fixture(`od-workspace-sync-symlink-${side}-`);
