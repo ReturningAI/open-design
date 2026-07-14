@@ -172,6 +172,14 @@ function confirmExtraction() {
   if (button) fireEvent.click(button);
 }
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((next) => {
+    resolve = next;
+  });
+  return { promise, resolve };
+}
+
 function addSourceUrl(value: string) {
   const input = screen.getByPlaceholderText('https://github.com/org/repo') as HTMLInputElement;
   fireEvent.change(input, { target: { value } });
@@ -2673,6 +2681,96 @@ describe('DesignSystemDetailView', () => {
     expect(onProjectsRefresh).toHaveBeenCalledTimes(1);
     expect(onOpenProject).toHaveBeenCalledWith(project.id, 'ui_kits/app/index.html');
     expect(screen.queryByText('Could not open the design system workspace.')).toBeNull();
+  });
+
+  it('opens the declared workspace entry once when project refresh rerenders the parent callbacks', async () => {
+    const system: DesignSystemDetail = {
+      id: 'user:returning-ai',
+      title: 'ReturningAI',
+      category: 'Custom',
+      summary: 'ReturningAI Studio.',
+      swatches: [],
+      surface: 'web',
+      body: '# ReturningAI\n',
+      source: 'user',
+      status: 'draft',
+      isEditable: true,
+      projectId: 'ds-returning-ai',
+    };
+    const project: Project = {
+      id: 'ds-returning-ai',
+      name: 'ReturningAI',
+      skillId: null,
+      designSystemId: system.id,
+      createdAt: 1,
+      updatedAt: 1,
+      metadata: {
+        kind: 'other',
+        importedFrom: 'design-system',
+        entryFile: 'ui_kits/app/index.html',
+        sourceFileName: system.id,
+      },
+    };
+    const files: ProjectFile[] = [
+      { name: 'ui_kits/app/index.html', size: 42, mtime: 1, kind: 'html', mime: 'text/html' },
+    ];
+    const config: AppConfig = {
+      mode: 'daemon',
+      apiKey: '',
+      baseUrl: '',
+      model: '',
+      agentId: 'agent-1',
+      agentModels: {},
+      skillId: null,
+      designSystemId: null,
+    };
+    const refresh = deferred<void>();
+    const onOpenProject = vi.fn();
+    const firstRefresh = vi.fn(() => refresh.promise);
+    const secondRefresh = vi.fn(async () => {});
+
+    mocks.fetchDesignSystem.mockResolvedValue(system);
+    mocks.ensureDesignSystemWorkspace.mockResolvedValue({ project, files });
+    mocks.listConversations.mockResolvedValue([
+      { id: 'conv-design-system', projectId: project.id, title: 'Design system', createdAt: 1, updatedAt: 1 },
+    ]);
+
+    const props = {
+      id: system.id,
+      selectedId: system.id,
+      config,
+      agents: [{ id: 'agent-1', name: 'OpenCode', bin: 'opencode', available: true, models: [] }],
+      onBack: () => {},
+      onSetDefault: () => {},
+    };
+    const firstOpen = (...args: Parameters<NonNullable<React.ComponentProps<typeof DesignSystemDetailView>['onOpenProject']>>) =>
+      onOpenProject(...args);
+    const view = render(
+      <DesignSystemDetailView
+        {...props}
+        onOpenProject={firstOpen}
+        onProjectsRefresh={firstRefresh}
+      />,
+    );
+
+    await waitFor(() => expect(firstRefresh).toHaveBeenCalledTimes(1));
+
+    const secondOpen = (...args: Parameters<NonNullable<React.ComponentProps<typeof DesignSystemDetailView>['onOpenProject']>>) =>
+      onOpenProject(...args);
+    view.rerender(
+      <DesignSystemDetailView
+        {...props}
+        onOpenProject={secondOpen}
+        onProjectsRefresh={secondRefresh}
+      />,
+    );
+    refresh.resolve();
+
+    await waitFor(() =>
+      expect(onOpenProject).toHaveBeenCalledWith(project.id, 'ui_kits/app/index.html'),
+    );
+    expect(onOpenProject).toHaveBeenCalledTimes(1);
+    expect(secondRefresh).not.toHaveBeenCalled();
   });
 
   it('shows a terminal error when workspace creation and project fallback both fail', async () => {

@@ -1672,7 +1672,12 @@ export function DesignSystemDetailView({
   const pendingWorkspaceFileWritesRef = useRef<Map<string, string>>(new Map());
   const workspaceTabsLoadedRef = useRef(false);
   const openedProjectRef = useRef<string | null>(null);
+  const onOpenProjectRef = useRef(onOpenProject);
+  const onProjectsRefreshRef = useRef(onProjectsRefresh);
   const suppressedInitialConversationProjectIdsRef = useRef<Set<string>>(new Set());
+  onOpenProjectRef.current = onOpenProject;
+  onProjectsRefreshRef.current = onProjectsRefresh;
+  const redirectsToProject = Boolean(onOpenProject);
 
   useEffect(() => {
     let cancelled = false;
@@ -1732,14 +1737,16 @@ export function DesignSystemDetailView({
       const projectId = resolved.projectId;
       setWorkspaceProjectId(projectId);
       setWorkspaceProjectFiles(resolved.files);
-      if (onOpenProject && openedProjectRef.current !== projectId) {
+      if (onOpenProjectRef.current && openedProjectRef.current !== projectId) {
         openedProjectRef.current = projectId;
-        await onProjectsRefresh?.();
+        await onProjectsRefreshRef.current?.();
         if (!cancelled) {
+          const openProject = onOpenProjectRef.current;
+          if (!openProject) return;
           if (resolved.entryIssue) {
-            onOpenProject(projectId, resolved.entryFile, resolved.entryIssue);
+            openProject(projectId, resolved.entryFile, resolved.entryIssue);
           } else {
-            onOpenProject(projectId, resolved.entryFile);
+            openProject(projectId, resolved.entryFile);
           }
         }
       }
@@ -1748,7 +1755,7 @@ export function DesignSystemDetailView({
     return () => {
       cancelled = true;
     };
-  }, [onOpenProject, onProjectsRefresh, system]);
+  }, [redirectsToProject, system]);
 
   useEffect(() => {
     if (!workspaceProjectId) return undefined;
