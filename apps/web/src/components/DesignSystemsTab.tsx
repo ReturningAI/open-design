@@ -40,6 +40,7 @@ import {
 } from '../providers/registry';
 import { downloadDesignSystemArchive, downloadProjectArchive } from '../runtime/exports';
 import { useDesignKit } from '../runtime/design-kit';
+import { getProject } from '../state/projects';
 import { DesignKitView, HeaderActionsMenu, type DesignKitActionFeedbackTone, type HeaderMenuAction } from './DesignKitView';
 import { designSystemLogoHost, isUserSystem } from './design-system-metadata';
 import { Icon } from './Icon';
@@ -1021,6 +1022,10 @@ function DesignSystemDetail({
   const [reloadKey, setReloadKey] = useState(0);
   const [downloading, setDownloading] = useState(false);
   const [downloadFailed, setDownloadFailed] = useState(false);
+  const [showcaseEntry, setShowcaseEntry] = useState<{
+    html: string;
+    baseHref: string;
+  } | null>(null);
   const lastSystemIdRef = useRef<string | null>(null);
 
   // The design-system project is the single source of truth. Re-read the full
@@ -1057,6 +1062,50 @@ function DesignSystemDetail({
   const projectId = detail?.projectId ?? system.projectId;
   const kitProjectId = detailResolved ? projectId : undefined;
 
+  // A user design system may declare a full HTML editor as its project entry.
+  // Treat that declaration as authoritative only when it is an HTML file that
+  // still exists in the current project inventory. Missing, stale, or invalid
+  // entries fall back to the existing metadata-first detail view.
+  useEffect(() => {
+    let cancelled = false;
+    setShowcaseEntry(null);
+    if (!isUser || !detailResolved || !projectId) return () => { cancelled = true; };
+
+    void (async () => {
+      const [project, files] = await Promise.all([
+        getProject(projectId),
+        fetchProjectFiles(projectId),
+      ]);
+      const entryFile = project?.metadata?.entryFile?.trim();
+      if (!entryFile || !/\.html?$/i.test(entryFile)) return null;
+
+      const available = new Set(
+        files.flatMap((file) => [file.name, file.path]
+          .filter((value): value is string => Boolean(value))),
+      );
+      if (!available.has(entryFile)) return null;
+
+      const html = await fetchProjectFileText(projectId, entryFile, { cache: 'no-store' });
+      if (!html || !/<(?:!doctype\s+html|html|body|main)\b/i.test(html)) return null;
+      const slash = entryFile.lastIndexOf('/');
+      const entryDir = slash >= 0 ? entryFile.slice(0, slash + 1) : '';
+      return {
+        html,
+        baseHref: projectRawUrl(projectId, entryDir),
+      };
+    })().then((entry) => {
+      if (!cancelled) setShowcaseEntry(entry);
+    }).catch(() => {
+      if (!cancelled) setShowcaseEntry(null);
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [detailResolved, isUser, projectId, reloadKey]);
+
+  const showcaseHtml = showcaseEntry?.html ?? null;
+
   // Direct in-panel DS edits (E3 / §3.6). All carry edit_surface=direct_module
   // + artifact_kind=design_system + the DS id so "edit depth" drills down.
   function emitEditClick(
@@ -1081,7 +1130,7 @@ function DesignSystemDetail({
     body: detail?.body,
     packageInfo: detail?.packageInfo,
     swatches: system.swatches,
-    showcaseHtml: null,
+    showcaseHtml,
     // Read-only is enforced by withholding the edit handlers below — not by
     // this flag. Keep user systems "editable" so their kit renders live from
     // the project (the SSOT / latest) rather than a stale published snapshot.
@@ -1169,7 +1218,7 @@ function DesignSystemDetail({
           title={t('dsManager.openSystemAria', { title: system.title })}
         >
           <Icon name={actionBusy === 'edit' ? 'spinner' : 'sparkles'} />
-          {t('dsManager.editWithAgent')}
+          {showcaseHtml ? 'Open Studio' : t('dsManager.editWithAgent')}
         </Button>
       ) : null}
       {isUser ? (
@@ -1199,7 +1248,10 @@ function DesignSystemDetail({
           kit={kit}
           badgeSlot={badgeSlot}
           actionsSlot={actionsSlot}
-          showCover={false}
+          showCover={Boolean(showcaseHtml)}
+          showcaseLabel={showcaseHtml ? 'Editable Studio' : undefined}
+          showcasePreviewTitle={showcaseHtml ? `${system.title} Studio preview` : undefined}
+          showcaseBaseHref={showcaseEntry?.baseHref}
           topSlot={isUser ? (
             <DesignSystemLifecycle
               key={`${system.id}:${system.updatedAt ?? ''}:${system.status ?? ''}`}

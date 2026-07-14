@@ -263,6 +263,12 @@ export interface DesignKitViewProps {
    * read-only Design Systems manager hides it as redundant.
    */
   showCover?: boolean;
+  /** Optional visible label for a declared editable HTML showcase entry. */
+  showcaseLabel?: string;
+  /** Accessible iframe title for a declared showcase entry. */
+  showcasePreviewTitle?: string;
+  /** Base URL used to resolve relative assets in a declared showcase entry. */
+  showcaseBaseHref?: string;
   /**
    * Opens a full, scrollable preview when the user clicks the hover button
    * over the showcase cover. When omitted, the cover falls back to a built-in
@@ -301,6 +307,9 @@ function DesignKitViewInner({
   topSlot,
   stickyHeader = false,
   showCover = true,
+  showcaseLabel,
+  showcasePreviewTitle,
+  showcaseBaseHref,
   onPreviewCover,
   designMd,
   onUploadModule,
@@ -1052,12 +1061,15 @@ function DesignKitViewInner({
             <span className={styles.coverFrameViewport} aria-hidden>
               <iframe
                 className={styles.coverFrame}
-                title={`${kit.name} preview`}
+                title={showcasePreviewTitle ?? `${kit.name} preview`}
                 sandbox={DESIGN_KIT_PREVIEW_SANDBOX}
-                srcDoc={buildSrcdoc(kit.showcaseHtml)}
+                srcDoc={buildSrcdoc(kit.showcaseHtml, { baseHref: showcaseBaseHref })}
                 tabIndex={-1}
               />
             </span>
+            {showcaseLabel ? (
+              <span className={styles.coverEntryLabel}>{showcaseLabel}</span>
+            ) : null}
             {!compact ? (
               <button
                 type="button"
@@ -1792,9 +1804,9 @@ function DesignKitViewInner({
                     <iframe
                       className={styles.assetModalFrame}
                       data-testid="design-kit-cover-preview-frame"
-                      title={`${kit.name} preview`}
+                      title={showcasePreviewTitle ?? `${kit.name} preview`}
                       sandbox={DESIGN_KIT_PREVIEW_SANDBOX}
-                      srcDoc={buildSrcdoc(kit.showcaseHtml)}
+                      srcDoc={buildSrcdoc(kit.showcaseHtml, { baseHref: showcaseBaseHref })}
                     />
                   </div>
                 </div>

@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DesignSystemOperationalStatus, DesignSystemSummary } from '@open-design/contracts';
 
 import { DesignSystemsTab } from '../../src/components/DesignSystemsTab';
+import { getProject } from '../../src/state/projects';
 import {
   createDesignSystemBackup,
   fetchDesignSystem,
@@ -51,8 +52,19 @@ vi.mock('../../src/providers/registry', async () => {
 
 vi.mock('../../src/runtime/exports', () => exportMocks);
 
+vi.mock('../../src/state/projects', async () => {
+  const actual = await vi.importActual<typeof import('../../src/state/projects')>(
+    '../../src/state/projects',
+  );
+  return {
+    ...actual,
+    getProject: vi.fn(async () => null),
+  };
+});
+
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
   exportMocks.downloadDesignSystemArchive.mockReset();
   exportMocks.downloadDesignSystemArchive.mockResolvedValue(true);
   exportMocks.downloadProjectArchive.mockReset();
@@ -61,6 +73,7 @@ afterEach(() => {
   vi.mocked(fetchDesignSystemBackups).mockResolvedValue([]);
   vi.mocked(fetchProjectFiles).mockResolvedValue([]);
   vi.mocked(fetchProjectFileText).mockResolvedValue(null);
+  vi.mocked(getProject).mockResolvedValue(null);
   vi.mocked(refreshDesignSystemDraft).mockResolvedValue(null);
   vi.mocked(publishDesignSystemDraft).mockResolvedValue(null);
   vi.mocked(createDesignSystemBackup).mockResolvedValue(null);
@@ -142,6 +155,117 @@ function lifecycleStatus(
 }
 
 describe('DesignSystemsTab', () => {
+  it('previews the manifest-declared editable Studio entry and opens it through the existing edit journey', async () => {
+    const onOpenSystem = vi.fn();
+    const returningAi = {
+      ...systems[0]!,
+      id: 'returning-ai',
+      title: 'ReturningAI',
+      projectId: 'ds-returning-ai',
+    };
+    vi.mocked(fetchDesignSystem).mockResolvedValueOnce({
+      ...returningAi,
+      body: '# ReturningAI',
+    });
+    vi.mocked(getProject).mockResolvedValueOnce({
+      id: 'ds-returning-ai',
+      name: 'ReturningAI',
+      skillId: null,
+      designSystemId: 'returning-ai',
+      createdAt: 1,
+      updatedAt: 2,
+      metadata: {
+        kind: 'other',
+        entryFile: 'ui_kits/app/index.html',
+      },
+    });
+    vi.mocked(fetchProjectFiles).mockResolvedValue([
+      {
+        name: 'ui_kits/app/index.html',
+        path: 'ui_kits/app/index.html',
+        size: 1200,
+        mtime: 1,
+        kind: 'code',
+        mime: 'text/html',
+      },
+    ]);
+    vi.mocked(fetchProjectFileText).mockImplementation(async (_projectId, name) => (
+      name === 'ui_kits/app/index.html'
+        ? '<!doctype html><html><body><main>Rich Studio</main></body></html>'
+        : null
+    ));
+
+    render(
+      <DesignSystemsTab
+        systems={[returningAi]}
+        selectedId={returningAi.id}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={onOpenSystem}
+      />,
+    );
+
+    const studioPreview = await screen.findByTitle('ReturningAI Studio preview');
+    expect(studioPreview).toBeTruthy();
+    expect(studioPreview.getAttribute('srcdoc')).toContain(
+      '<base href="/api/projects/ds-returning-ai/raw/ui_kits/app/">',
+    );
+    fireEvent.click(screen.getByTestId('design-kit-cover-preview'));
+    expect(screen.getByTestId('design-kit-cover-preview-frame').getAttribute('srcdoc')).toContain(
+      '<base href="/api/projects/ds-returning-ai/raw/ui_kits/app/">',
+    );
+    expect(screen.getByText('Editable Studio')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Open Studio' }));
+    expect(onOpenSystem).toHaveBeenCalledWith('returning-ai');
+    expect(fetchProjectFileText).toHaveBeenCalledWith(
+      'ds-returning-ai',
+      'ui_kits/app/index.html',
+      expect.objectContaining({ cache: 'no-store' }),
+    );
+  });
+
+  it('keeps the existing detail view when the declared editor entry is missing from the project', async () => {
+    const returningAi = {
+      ...systems[0]!,
+      id: 'returning-ai',
+      title: 'ReturningAI',
+      projectId: 'ds-returning-ai',
+    };
+    vi.mocked(fetchDesignSystem).mockResolvedValueOnce({
+      ...returningAi,
+      body: '# ReturningAI',
+    });
+    vi.mocked(getProject).mockResolvedValueOnce({
+      id: 'ds-returning-ai',
+      name: 'ReturningAI',
+      skillId: null,
+      designSystemId: 'returning-ai',
+      createdAt: 1,
+      updatedAt: 2,
+      metadata: {
+        kind: 'other',
+        entryFile: 'ui_kits/app/index.html',
+      },
+    });
+    vi.mocked(fetchProjectFiles).mockResolvedValue([]);
+
+    render(
+      <DesignSystemsTab
+        systems={[returningAi]}
+        selectedId={returningAi.id}
+        onSelect={() => {}}
+        onCreate={() => {}}
+        onOpenSystem={() => {}}
+      />,
+    );
+
+    await screen.findByTestId('design-kit-view-returning-ai');
+    await waitFor(() => expect(getProject).toHaveBeenCalledWith('ds-returning-ai'));
+    expect(screen.queryByTitle('ReturningAI Studio preview')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Open Studio' })).toBeNull();
+    expect(screen.getByRole('button', { name: /Edit with agent/i })).toBeTruthy();
+  });
+
   it('uses a manifest-declared row logo without probing an absent brand contract', async () => {
     vi.mocked(fetchProjectFiles).mockResolvedValueOnce([
       { name: 'manifest.json', size: 100, mtime: 1, kind: 'code', mime: 'application/json' },
