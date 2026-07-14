@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -12,6 +13,29 @@ import {
 import { registerDesignSystemOwnership } from '../src/design-systems/state-store.js';
 
 const DESIGN_SYSTEM_ID = 'user:published-fixture';
+
+type SnapshotFileEntry = {
+  path: string;
+  sha256: string;
+  size: number;
+  mode: number;
+};
+
+function packageDigest(files: SnapshotFileEntry[]): string {
+  const hash = createHash('sha256');
+  for (const entry of files) {
+    hash
+      .update(entry.path)
+      .update('\0')
+      .update(entry.sha256)
+      .update('\0')
+      .update(String(entry.size))
+      .update('\0')
+      .update(String(entry.mode))
+      .update('\n');
+  }
+  return hash.digest('hex');
+}
 
 async function fixture(prefix: string) {
   const root = await mkdtemp(path.join(tmpdir(), prefix));
@@ -128,6 +152,86 @@ describe('verified design-system publication', () => {
         'utf8',
       ),
     ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
+  it('reads a legacy polluted revision before superseding it with a clean publish', async () => {
+    const setup = await fixture('od-published-legacy-internal-files-');
+    roots.push(setup.root);
+    await mkdir(path.join(setup.workspaceDir, '.od-skills', 'returning-designer-copilot'), {
+      recursive: true,
+    });
+    const managedSkill = '# Daemon-managed skill\n';
+    await writeFile(
+      path.join(setup.workspaceDir, '.od-skills', 'returning-designer-copilot', 'SKILL.md'),
+      managedSkill,
+    );
+
+    const initial = await publishDesignSystemDraft({
+      runtimeDataDir: setup.runtimeDataDir,
+      designSystemId: DESIGN_SYSTEM_ID,
+      workspaceDir: setup.workspaceDir,
+      title: 'Published Fixture',
+      project: { id: 'ds-published-fixture' },
+      registry: { id: DESIGN_SYSTEM_ID, status: 'draft' },
+      syncPlan: { status: 'workspace-ahead', conflicts: [] },
+      revisionId: 'revision-legacy-polluted',
+    });
+    const revisionDir = path.dirname(path.dirname(initial.packageRoot));
+    const manifestPath = path.join(revisionDir, 'manifest.json');
+    const pointerPath = path.join(
+      setup.runtimeDataDir,
+      'design-system-state',
+      encodeURIComponent(DESIGN_SYSTEM_ID),
+      'current-published.json',
+    );
+    const pollutedRelativePath = '.od-skills/returning-designer-copilot/SKILL.md';
+    const pollutedPath = path.join(initial.packageRoot, ...pollutedRelativePath.split('/'));
+    await mkdir(path.dirname(pollutedPath), { recursive: true });
+    await writeFile(pollutedPath, managedSkill);
+    await chmod(pollutedPath, 0o644);
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8')) as {
+      files: SnapshotFileEntry[];
+      publishedPackageDigest: string;
+    };
+    manifest.files.push({
+      path: pollutedRelativePath,
+      sha256: createHash('sha256').update(managedSkill).digest('hex'),
+      size: Buffer.byteLength(managedSkill),
+      mode: 0o644,
+    });
+    manifest.files.sort((left, right) => left.path.localeCompare(right.path));
+    manifest.publishedPackageDigest = packageDigest(manifest.files);
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const pointer = JSON.parse(await readFile(pointerPath, 'utf8')) as {
+      publishedPackageDigest: string;
+    };
+    pointer.publishedPackageDigest = manifest.publishedPackageDigest;
+    await writeFile(pointerPath, `${JSON.stringify(pointer, null, 2)}\n`);
+
+    await expect(resolvePublishedDesignSystemSnapshot({
+      runtimeDataDir: setup.runtimeDataDir,
+      designSystemId: DESIGN_SYSTEM_ID,
+    })).resolves.toMatchObject({
+      manifest: { revisionId: 'revision-legacy-polluted' },
+    });
+
+    const clean = await publishDesignSystemDraft({
+      runtimeDataDir: setup.runtimeDataDir,
+      designSystemId: DESIGN_SYSTEM_ID,
+      workspaceDir: setup.workspaceDir,
+      title: 'Published Fixture',
+      project: { id: 'ds-published-fixture' },
+      registry: { id: DESIGN_SYSTEM_ID, status: 'published' },
+      syncPlan: { status: 'workspace-ahead', conflicts: [] },
+      revisionId: 'revision-clean-successor',
+    });
+    expect(clean.files.map((entry) => entry.path)).not.toContain(pollutedRelativePath);
+    await expect(resolvePublishedDesignSystemSnapshot({
+      runtimeDataDir: setup.runtimeDataDir,
+      designSystemId: DESIGN_SYSTEM_ID,
+    })).resolves.toMatchObject({
+      manifest: { revisionId: 'revision-clean-successor' },
+    });
   });
 
   it('rejects a non-DESIGN asset mutation even when the pointer still says published', async () => {

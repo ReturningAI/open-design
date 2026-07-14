@@ -474,7 +474,9 @@ async function verifySnapshotDirectory(
   const dirId = userDirId(designSystemId);
   const packageParentRoot = path.join(revisionDir, 'package');
   const packageRoot = path.join(packageParentRoot, dirId);
-  const files = await collectPackageFiles(packageRoot);
+  const files = await collectPackageFiles(packageRoot, {
+    includeDaemonManagedSkills: manifest.files.some((entry) => entry.path.startsWith('.od-skills/')),
+  });
   if (JSON.stringify(files) !== JSON.stringify(manifest.files)) {
     throw new Error('published package file manifest mismatch');
   }
@@ -492,7 +494,10 @@ async function verifySnapshotDirectory(
   return { revisionDir, packageParentRoot, packageRoot, manifest, prompt };
 }
 
-async function collectPackageFiles(root: string): Promise<PublishedDesignSystemFileEntry[]> {
+async function collectPackageFiles(
+  root: string,
+  options: { includeDaemonManagedSkills?: boolean } = {},
+): Promise<PublishedDesignSystemFileEntry[]> {
   const rootStats = await lstat(root);
   if (!rootStats.isDirectory() || rootStats.isSymbolicLink()) {
     throw new Error(`published package root is not a regular directory: ${root}`);
@@ -502,7 +507,7 @@ async function collectPackageFiles(root: string): Promise<PublishedDesignSystemF
     for (const entry of (await readdir(dir, { withFileTypes: true }))
       .sort((left, right) => left.name.localeCompare(right.name))) {
       const relativePath = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
-      if (excludePackagePath(relativePath, entry.name)) continue;
+      if (excludePackagePath(relativePath, entry.name, options)) continue;
       const absolute = path.join(dir, entry.name);
       const stats = await lstat(absolute);
       if (stats.isSymbolicLink()) throw new Error(`published package contains a symbolic link: ${relativePath}`);
@@ -633,7 +638,11 @@ async function syncDirectory(dir: string): Promise<void> {
   }
 }
 
-function excludePackagePath(relativePath: string, name: string): boolean {
+function excludePackagePath(
+  relativePath: string,
+  name: string,
+  options: { includeDaemonManagedSkills?: boolean } = {},
+): boolean {
   const segments = relativePath.split('/');
   if (segments.includes('.git') || segments.includes('node_modules')) return true;
   if (name === '.DS_Store' || isEditorTemporaryName(name)) return true;
@@ -642,7 +651,7 @@ function excludePackagePath(relativePath: string, name: string): boolean {
   if (
     segments[0] === '.file-versions'
     || segments[0] === '.live-artifacts'
-    || segments[0] === '.od-skills'
+    || (!options.includeDaemonManagedSkills && segments[0] === '.od-skills')
   ) return true;
   return false;
 }
