@@ -185,7 +185,11 @@ interface DetailProps {
   config: AppConfig;
   agents: AgentInfo[];
   onBack: () => void;
-  onOpenProject?: (projectId: string) => void;
+  onOpenProject?: (
+    projectId: string,
+    fileName?: string,
+    entryIssue?: ResolvedDesignSystemWorkspaceProject['entryIssue'],
+  ) => void;
   onSetDefault: (id: string) => void;
   onSystemsRefresh?: () => Promise<void> | void;
   onProjectsRefresh?: () => Promise<void> | void;
@@ -201,6 +205,13 @@ type DesignMdPreviewTheme = 'light' | 'dark';
 interface ResolvedDesignSystemWorkspaceProject {
   projectId: string;
   files: ProjectFile[];
+  entryFile: string;
+  entryIssue?: {
+    code: 'UNSAFE_EDITOR_ENTRY' | 'INVALID_EDITOR_ENTRY' | 'MISSING_EDITOR_ENTRY';
+    message: string;
+    fallbackFile: 'DESIGN.md';
+    entryFile?: string;
+  };
 }
 
 interface SetupState {
@@ -304,6 +315,8 @@ async function resolveDesignSystemWorkspaceProject(
     return {
       projectId: workspace.project.id,
       files: workspace.files,
+      entryFile: workspace.project.metadata?.entryFile ?? 'DESIGN.md',
+      ...(workspace.entryIssue ? { entryIssue: workspace.entryIssue } : {}),
     };
   }
   if (!system.projectId) return null;
@@ -313,6 +326,7 @@ async function resolveDesignSystemWorkspaceProject(
   return {
     projectId: system.projectId,
     files,
+    entryFile: fallbackProject.metadata?.entryFile ?? 'DESIGN.md',
   };
 }
 
@@ -1721,7 +1735,13 @@ export function DesignSystemDetailView({
       if (onOpenProject && openedProjectRef.current !== projectId) {
         openedProjectRef.current = projectId;
         await onProjectsRefresh?.();
-        if (!cancelled) onOpenProject(projectId);
+        if (!cancelled) {
+          if (resolved.entryIssue) {
+            onOpenProject(projectId, resolved.entryFile, resolved.entryIssue);
+          } else {
+            onOpenProject(projectId, resolved.entryFile);
+          }
+        }
       }
     }
     void syncWorkspaceProject();

@@ -1535,6 +1535,115 @@ describe('project locations routes', () => {
     await expect(readdir(extDir)).resolves.toEqual([]);
   });
 
+  it('pins a verified user publication and replaces or clears the pin with designSystemId', async () => {
+    const createDesignSystemResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Project pin ${Date.now()}`,
+        status: 'draft',
+        body: '# Project pin revision A\n',
+        artifactMode: 'agent-managed',
+      }),
+    });
+    expect(createDesignSystemResp.status).toBe(201);
+    const designSystemId = (
+      (await createDesignSystemResp.json()) as { designSystem: { id: string } }
+    ).designSystem.id;
+    const refreshResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      },
+    );
+    expect(refreshResp.status).toBe(200);
+    const publishResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/publish`,
+      { method: 'POST' },
+    );
+    expect(publishResp.status).toBe(201);
+    const publicationA = (
+      (await publishResp.json()) as {
+        published: {
+          revisionId: string;
+          publishedPackageDigest: string;
+          promptContextDigest: string;
+        };
+      }
+    ).published;
+    const expectedPin = {
+      designSystemId,
+      revisionId: publicationA.revisionId,
+      publishedPackageDigest: publicationA.publishedPackageDigest,
+      promptContextDigest: publicationA.promptContextDigest,
+    };
+
+    const projectId = `project-publication-pin-${Date.now()}`;
+    const createResp = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: projectId,
+        name: 'Pinned publication project',
+        designSystemId,
+        metadata: { kind: 'prototype' },
+      }),
+    });
+    expect(createResp.status).toBe(200);
+    const created = (await createResp.json()) as {
+      project: {
+        designSystemId: string | null;
+        metadata?: { designSystemPublication?: typeof expectedPin };
+      };
+    };
+    expect(created.project.metadata?.designSystemPublication).toEqual(expectedPin);
+
+    const forgedMetadataResp = await fetch(`${baseUrl}/api/projects/${projectId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        metadata: {
+          kind: 'prototype',
+          designSystemPublication: {
+            ...expectedPin,
+            publishedPackageDigest: '0'.repeat(64),
+          },
+        },
+      }),
+    });
+    expect(forgedMetadataResp.status).toBe(400);
+    const forgedError = (await forgedMetadataResp.json()) as {
+      error?: { code?: string; message?: string };
+    };
+    expect(forgedError.error?.code).toBe('BAD_REQUEST');
+    expect(forgedError.error?.message).toMatch(/publication pin/i);
+
+    const clearResp = await fetch(`${baseUrl}/api/projects/${projectId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ designSystemId: 'default' }),
+    });
+    expect(clearResp.status).toBe(200);
+    const cleared = (await clearResp.json()) as {
+      project: { designSystemId: string | null; metadata?: { designSystemPublication?: unknown } };
+    };
+    expect(cleared.project.designSystemId).toBe('default');
+    expect(cleared.project.metadata?.designSystemPublication).toBeUndefined();
+
+    const restoreResp = await fetch(`${baseUrl}/api/projects/${projectId}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ designSystemId }),
+    });
+    expect(restoreResp.status).toBe(200);
+    const restored = (await restoreResp.json()) as {
+      project: { metadata?: { designSystemPublication?: typeof expectedPin } };
+    };
+    expect(restored.project.metadata?.designSystemPublication).toEqual(expectedPin);
+  });
+
   it('PUT /api/project-locations rejects non-array locations body', async () => {
     const resp = await fetch(`${baseUrl}/api/project-locations`, {
       method: 'PUT',

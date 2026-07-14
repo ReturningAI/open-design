@@ -22,6 +22,10 @@ import {
 
 import { parseFrontmatter } from './frontmatter.js';
 import type { FrontmatterObject, FrontmatterValue } from './frontmatter.js';
+import {
+  registerDesignSystemOwnership,
+  type DesignSystemOwnership,
+} from './state-store.js';
 import { extractSwiftColors } from './swift-colors.js';
 
 export type DesignSystemSurface = 'web' | 'image' | 'video' | 'audio';
@@ -132,7 +136,7 @@ export type DesignSystemRevisionFileChange = {
 
 type ColorToken = { name: string; value: string };
 type SwatchRow = { values: string[]; filledAllSlots: boolean };
-type DesignSystemProjectManifest = {
+export type DesignSystemProjectManifest = {
   schemaVersion: 'od-design-system-project/v1';
   id: string;
   name: string;
@@ -140,10 +144,13 @@ type DesignSystemProjectManifest = {
   description?: string;
   files: {
     design: 'DESIGN.md';
-    tokens: 'tokens.css';
-    designTokens?: 'design-tokens.json';
-    tailwind?: 'tailwind-v4.css';
-    components?: 'components.html';
+    tokens: string;
+    designTokens?: string;
+    tailwind?: string;
+    components?: string;
+    logo?: string;
+    index?: string;
+    brand?: string;
   };
   assetsDir?: 'assets';
   previewDir?: 'preview';
@@ -170,12 +177,27 @@ type DesignSystemProjectManifest = {
     report?: string;
     snippets?: string;
   };
+  editor?: {
+    entryFile: string;
+  };
   importMode?: 'normalized' | 'hybrid' | 'verbatim';
   craft?: {
     applies?: string[];
     suggested?: string[];
     exemptions?: string[];
   };
+};
+
+export type DesignSystemEditorEntryIssue = {
+  code: 'UNSAFE_EDITOR_ENTRY' | 'INVALID_EDITOR_ENTRY' | 'MISSING_EDITOR_ENTRY';
+  message: string;
+  fallbackFile: 'DESIGN.md';
+  entryFile?: string;
+};
+
+export type DesignSystemProjectManifestRead = {
+  manifest: DesignSystemProjectManifest | null;
+  entryIssue?: DesignSystemEditorEntryIssue;
 };
 
 export type DesignSystemProvenance = {
@@ -210,34 +232,6 @@ type AtomicTextFileSnapshot =
   | { existed: true; content: string }
   | { existed: false };
 
-export const LEGACY_DESIGN_SYSTEM_ARTIFACTS = [
-  {
-    legacyPath: 'preview/colors-ui-palette.html',
-    replacementPaths: ['preview/colors-primary.html'],
-  },
-  {
-    legacyPath: 'preview/colors-node-types.html',
-    replacementPaths: ['preview/colors-theme-light.html', 'preview/colors-theme-dark.html'],
-  },
-  {
-    legacyPath: 'preview/typography-scale.html',
-    replacementPaths: ['preview/typography-specimens.html'],
-  },
-  {
-    legacyPath: 'preview/spacing-system.html',
-    replacementPaths: ['preview/spacing-tokens.html', 'preview/spacing-radius.html', 'preview/spacing-shadows.html'],
-  },
-  {
-    legacyPath: 'preview/logo-variants.html',
-    replacementPaths: ['preview/brand-assets.html'],
-  },
-  {
-    legacyPath: 'ui_kits/generated_interface',
-    replacementPaths: ['ui_kits/app/index.html'],
-    removeDirectory: true,
-  },
-] as const;
-
 export type UserDesignSystemInput = {
   title?: string;
   summary?: string;
@@ -248,6 +242,12 @@ export type UserDesignSystemInput = {
   body?: string;
   sourceNotes?: string;
   provenance?: DesignSystemProvenance;
+};
+
+export type CreateUserDesignSystemOwnership = {
+  runtimeDataDir: string;
+  ownership: Extract<DesignSystemOwnership, 'daemon-created' | 'brand-owned'>;
+  draftProjectId?: string;
 };
 
 export type UserDesignSystemRevisionInput = {
@@ -428,6 +428,9 @@ async function listAvailableDesignSystemPackageFiles(
   add(manifest.files.components);
   add(manifest.files.designTokens);
   add(manifest.files.tailwind);
+  add(manifest.files.logo);
+  add(manifest.files.index);
+  add(manifest.files.brand);
   add(manifest.usage);
   add(manifest.componentsManifest);
   for (const page of manifest.preview?.pages ?? []) add(page.path);
@@ -492,7 +495,15 @@ export async function readDesignSystemAssets(
 ): Promise<DesignSystemAssets> {
   const dirId = stripPrefixAndValidateId(id, id.startsWith('user:') ? 'user:' : '');
   if (!dirId) return {};
-  const brandRoot = path.join(root, dirId);
+  return readDesignSystemAssetsFromPackageRoot(path.join(root, dirId), id);
+}
+
+export async function readDesignSystemAssetsFromPackageRoot(
+  brandRoot: string,
+  id: string,
+): Promise<DesignSystemAssets> {
+  const dirId = stripPrefixAndValidateId(id, id.startsWith('user:') ? 'user:' : '');
+  if (!dirId) return {};
   const manifest = await readProjectManifest(brandRoot, dirId);
   const [usageMd, tokensCss, fixtureHtml, componentsManifestJson] = await Promise.all([
     readManifestFileOptional(brandRoot, manifest?.usage ?? 'USAGE.md'),
@@ -635,6 +646,71 @@ export function digestDesignSystemContext(input: {
     importMode: input.importMode ?? null,
   };
   return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex');
+}
+
+export type DesignSystemPromptContext = DesignSystemAssets & {
+  id: string;
+  title: string;
+  body: string;
+  digest: string;
+};
+
+/** Resolve every prompt-bearing field from one explicit package root.
+ *
+ * Unlike resolveDesignSystemAssets this intentionally bypasses the live-root
+ * cache and fallback chain. Published snapshot verification and generation
+ * must derive all bytes from the selected immutable revision only.
+ */
+export async function resolveDesignSystemPromptContextFromRoot(
+  designSystemId: string,
+  title: string,
+  packageParentRoot: string,
+): Promise<DesignSystemPromptContext> {
+  const dirId = stripPrefixAndValidateId(
+    designSystemId,
+    designSystemId.startsWith('user:') ? 'user:' : '',
+  );
+  if (!dirId) throw new Error(`invalid design-system id: ${designSystemId}`);
+  return resolveDesignSystemPromptContextFromPackageRoot(
+    designSystemId,
+    title,
+    path.join(packageParentRoot, dirId),
+  );
+}
+
+export async function resolveDesignSystemPromptContextFromPackageRoot(
+  designSystemId: string,
+  title: string,
+  packageRoot: string,
+): Promise<DesignSystemPromptContext> {
+  const dirId = stripPrefixAndValidateId(
+    designSystemId,
+    designSystemId.startsWith('user:') ? 'user:' : '',
+  );
+  if (!dirId) throw new Error(`invalid design-system id: ${designSystemId}`);
+  const manifest = await readProjectManifest(packageRoot, dirId);
+  const body = await readFileOptional(
+    path.join(packageRoot, manifest?.files.design ?? 'DESIGN.md'),
+  );
+  if (body === undefined) throw new Error(`design-system package is missing DESIGN.md: ${designSystemId}`);
+  const assets = await readDesignSystemAssetsFromPackageRoot(packageRoot, designSystemId);
+  const digest = digestDesignSystemContext({
+    id: designSystemId,
+    title,
+    body,
+    ...(assets.usageMd !== undefined ? { usageMd: assets.usageMd } : {}),
+    ...(assets.tokensCss !== undefined ? { tokensCss: assets.tokensCss } : {}),
+    ...(assets.componentsManifest !== undefined
+      ? { componentsManifest: assets.componentsManifest }
+      : {}),
+    ...(assets.fixtureHtml !== undefined ? { fixtureHtml: assets.fixtureHtml } : {}),
+    ...(assets.pullIndex !== undefined ? { pullIndex: assets.pullIndex } : {}),
+    ...(assets.importMode !== undefined ? { importMode: assets.importMode } : {}),
+  });
+  if (digest === null) {
+    throw new Error(`design-system package has no prompt context: ${designSystemId}`);
+  }
+  return { id: designSystemId, title, body, ...assets, digest };
 }
 
 export async function resolveDesignSystemAssets(
@@ -873,6 +949,9 @@ function buildDesignSystemPullIndex(
   add(manifest.sourceFiles?.snippets, 'source snippet index');
   add(manifest.files.designTokens, 'derived Design Tokens JSON');
   add(manifest.files.tailwind, 'derived Tailwind v4 theme CSS');
+  add(manifest.files.logo, 'primary logo');
+  add(manifest.files.index, 'package overview');
+  add(manifest.files.brand, 'finalized Brand contract');
 
   if (entries.length === 0) return undefined;
   return ['Additional design-system files declared by manifest.json:', ...entries].join('\n');
@@ -896,6 +975,9 @@ async function buildDesignSystemPullFileAllowlist(
   add(manifest.sourceFiles?.snippets);
   add(manifest.files.designTokens);
   add(manifest.files.tailwind);
+  add(manifest.files.logo);
+  add(manifest.files.index);
+  add(manifest.files.brand);
 
   if (manifest.assetsDir === 'assets') {
     await addFilesUnderDeclaredDir(brandRoot, 'assets', allowed);
@@ -940,6 +1022,9 @@ async function isAllowedDesignSystemStaticFile(
   add(manifest?.files.components ?? 'components.html');
   add(manifest?.files.designTokens);
   add(manifest?.files.tailwind);
+  add(manifest?.files.logo);
+  add(manifest?.files.index);
+  add(manifest?.files.brand);
   add(manifest?.usage ?? 'USAGE.md');
   add(manifest?.componentsManifest ?? 'components.manifest.json');
   for (const page of manifest?.preview?.pages ?? []) add(page.path);
@@ -1154,6 +1239,7 @@ async function readManifestJsonOptional(
 export async function createUserDesignSystem(
   root: string,
   input: UserDesignSystemInput,
+  ownershipRegistration?: CreateUserDesignSystemOwnership,
 ): Promise<DesignSystemSummary> {
   const title = normalizeTitle(input.title);
   const { dirId, dir } = await reserveUniqueSlugDirectory(root, slugify(title));
@@ -1201,7 +1287,18 @@ export async function createUserDesignSystem(
       isEditable: true,
       defaultStatus: 'draft',
     });
-    return listed.find((s) => s.id === `user:${dirId}`)!;
+    const created = listed.find((s) => s.id === `user:${dirId}`)!;
+    if (ownershipRegistration) {
+      await registerDesignSystemOwnership({
+        runtimeDataDir: ownershipRegistration.runtimeDataDir,
+        designSystemId: created.id,
+        ownership: ownershipRegistration.ownership,
+        ...(ownershipRegistration.draftProjectId
+          ? { draftProjectId: ownershipRegistration.draftProjectId }
+          : {}),
+      });
+    }
+    return created;
   } catch (err) {
     if (createdDir) await rm(dir, { recursive: true, force: true });
     throw err;
@@ -1269,49 +1366,6 @@ export async function updateUserDesignSystem(
   return listed.find((s) => s.id === `user:${dirId}`) ?? null;
 }
 
-// A design-system workspace project mirrors its design system's title:
-// ensureUserDesignSystemWorkspaceProject re-stamps the project name from
-// the registry title every time the workspace is ensured, so a rename
-// applied only to the project row silently reverts on the next open.
-// Renames on these projects must instead be written through to the
-// design-system title — the sync then carries the new name back onto the
-// project and both records agree.
-export function workspaceRenameDesignSystemId(project: {
-  designSystemId?: string | null;
-  metadata?: unknown;
-}): string | null {
-  const id = typeof project?.designSystemId === 'string' ? project.designSystemId : '';
-  if (!id.startsWith('user:')) return null;
-  const metadata = project?.metadata;
-  const importedFrom =
-    metadata && typeof metadata === 'object'
-      ? (metadata as Record<string, unknown>).importedFrom
-      : undefined;
-  return importedFrom === 'design-system' ? id : null;
-}
-
-// 'not-applicable': the project is not a design-system workspace (or the
-// name is blank) — the rename does not involve a design system at all.
-// 'propagated': the bound design system's title now matches the new name.
-// 'failed': the project IS bound to a user design system but the title
-// could not be written through (e.g. the entry is missing on disk).
-// Callers must not persist the project-row rename on 'failed' — doing so
-// recreates the silent revert this write-through exists to prevent.
-export type WorkspaceRenamePropagation = 'not-applicable' | 'propagated' | 'failed';
-
-export async function propagateWorkspaceProjectRename(
-  root: string,
-  project: { designSystemId?: string | null; metadata?: unknown },
-  name: unknown,
-): Promise<WorkspaceRenamePropagation> {
-  const id = workspaceRenameDesignSystemId(project);
-  if (!id) return 'not-applicable';
-  const title = typeof name === 'string' ? name.trim() : '';
-  if (!title) return 'not-applicable';
-  const updated = await updateUserDesignSystem(root, id, { title });
-  return updated != null ? 'propagated' : 'failed';
-}
-
 export async function linkUserDesignSystemProject(
   root: string,
   id: string,
@@ -1326,11 +1380,10 @@ export async function linkUserDesignSystemProject(
   } catch {
     return null;
   }
-  const existingMeta = await readUserMetadata(root, dirId);
-  await writeUserMetadata(root, dirId, {
-    ...existingMeta,
-    projectId: cleanProjectId,
-  });
+  // Runtime linkage is daemon-owned state. Keep this legacy helper read-only so
+  // callers cannot write metadata.json through an external package symlink.
+  // Existing metadata.projectId values remain readable for old installs.
+  void cleanProjectId;
   const listed = await listDesignSystems(root, {
     idPrefix: 'user:',
     source: 'user',
@@ -1472,7 +1525,6 @@ export async function listUserDesignSystemFiles(
   } catch {
     return null;
   }
-  await ensureGeneratedDesignSystemFiles(root, dirId);
   const files: DesignSystemFileSummary[] = [];
   await collectDesignSystemFiles(base, '', files);
   return files.sort((a, b) => {
@@ -1495,7 +1547,6 @@ export async function readUserDesignSystemFile(
   const filePath = path.resolve(base, cleanPath);
   if (filePath !== resolvedBase && !filePath.startsWith(`${resolvedBase}${path.sep}`))
     return null;
-  await ensureGeneratedDesignSystemFiles(root, dirId);
   try {
     const stats = await stat(filePath);
     if (!stats.isFile()) return null;
@@ -1532,8 +1583,6 @@ export async function buildUserDesignSystemArchive(
   } catch {
     return null;
   }
-  await ensureGeneratedDesignSystemFiles(root, dirId);
-
   const summaries: DesignSystemFileSummary[] = [];
   await collectDesignSystemFiles(base, '', summaries);
   const fileEntries = summaries.filter((entry) => entry.kind !== 'folder');
@@ -1720,208 +1769,6 @@ export function buildDesignSystemSkillsMarkdown(input: {
   lines.push('');
 
   return lines.join('\n');
-}
-
-async function ensureGeneratedDesignSystemFiles(root: string, id: string): Promise<void> {
-  const metadata = await readUserMetadata(root, id);
-  await migrateLegacyDesignSystemPackage(root, id, metadata);
-  if (metadata.artifactMode === 'agent-managed') return;
-  try {
-    const existing = await stat(path.join(root, id, 'README.md'));
-    if (existing.isFile()) return;
-  } catch {
-    // Generate the derived review files below.
-  }
-  try {
-    const body = await readFile(path.join(root, id, 'DESIGN.md'), 'utf8');
-    const title = normalizeTitle(metadata.title ?? firstHeading(body) ?? id);
-    const category = metadata.category ?? extractCategory(body) ?? 'Custom';
-    const surface = metadata.surface ?? extractSurface(body) ?? 'web';
-    await writeGeneratedDesignSystemFiles(root, id, {
-      title,
-      category,
-      surface,
-      summary: summarize(body),
-      ...(metadata.provenance ? { provenance: metadata.provenance } : {}),
-      ...(metadata.provenance ? { sourceNotes: provenanceToNotes(metadata.provenance) } : {}),
-      body,
-    });
-  } catch {
-    // Listing/reading still returns whatever exists.
-  }
-}
-
-async function migrateLegacyDesignSystemPackage(
-  root: string,
-  id: string,
-  metadata: UserDesignSystemMetadata,
-): Promise<void> {
-  const dir = path.join(root, id);
-  let body = '';
-  try {
-    body = await readFile(path.join(dir, 'DESIGN.md'), 'utf8');
-  } catch {
-    return;
-  }
-  const title = normalizeTitle(metadata.title ?? firstHeading(body) ?? id);
-  const summary = summarize(body) || 'A reusable Open Design design system.';
-  const palette = normalizeSwatches(body);
-  const copyIfMissing = async (from: string, to: string): Promise<boolean> => {
-    const fromPath = path.join(dir, ...from.split('/'));
-    const toPath = path.join(dir, ...to.split('/'));
-    try {
-      const existing = await stat(toPath);
-      if (existing.isFile()) return false;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    let content: Buffer;
-    try {
-      content = await readFile(fromPath);
-    } catch (err) {
-      if (isAbsenceError(err)) return false;
-      throw err;
-    }
-    await mkdir(path.dirname(toPath), { recursive: true });
-    await writeFile(toPath, content);
-    return true;
-  };
-  const writeIfMissing = async (relativePath: string, content: string): Promise<boolean> => {
-    const target = path.join(dir, ...relativePath.split('/'));
-    try {
-      const existing = await stat(target);
-      if (existing.isFile()) return false;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    await mkdir(path.dirname(target), { recursive: true });
-    await writeFile(target, content, 'utf8');
-    return true;
-  };
-
-  const migratedArtifacts = await Promise.all([
-    copyIfMissing('preview/colors-ui-palette.html', 'preview/colors-primary.html'),
-    copyIfMissing('preview/colors-node-types.html', 'preview/colors-theme-light.html'),
-    copyIfMissing('preview/colors-node-types.html', 'preview/colors-theme-dark.html'),
-    copyIfMissing('preview/typography-scale.html', 'preview/typography-specimens.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-tokens.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-radius.html'),
-    copyIfMissing('preview/spacing-system.html', 'preview/spacing-shadows.html'),
-    copyIfMissing('preview/logo-variants.html', 'preview/brand-assets.html'),
-    copyIfMissing('ui_kits/generated_interface/index.html', 'ui_kits/app/index.html'),
-  ]);
-
-  const appKitExists = await fileExists(path.join(dir, 'ui_kits', 'app', 'index.html'));
-  const hasLegacyArtifacts = await hasAnyLegacyDesignSystemArtifact(dir);
-  if (!hasLegacyArtifacts && !migratedArtifacts.some(Boolean)) {
-    await rewriteLegacyPackageDocumentationReferences(dir);
-    if (appKitExists) await writeDefaultUiKitComponentsIfMissing(dir, title);
-    return;
-  }
-
-  await Promise.all([
-    writeIfMissing(
-      'preview/components-buttons.html',
-      renderComponentCatalogHtml('Buttons', title, summary, palette),
-    ),
-    writeIfMissing(
-      'preview/components-inputs.html',
-      renderComponentCatalogHtml('Inputs', title, summary, palette),
-    ),
-    appKitExists
-      ? writeIfMissing(
-          'ui_kits/app/README.md',
-          `# ${title} UI Kit\n\nThis package was migrated from an earlier Open Design design-system workspace. Use \`index.html\` as the applied interface example and replace it with source-backed modular components when new repository evidence is available.\n`,
-        )
-      : Promise.resolve(false),
-    appKitExists
-      ? writeDefaultUiKitComponentsIfMissing(dir, title)
-      : Promise.resolve(false),
-  ]);
-  await rewriteLegacyPackageDocumentationReferences(dir);
-  await removeLegacyDesignSystemArtifacts(dir);
-}
-
-async function rewriteLegacyPackageDocumentationReferences(dir: string): Promise<void> {
-  await Promise.all(['DESIGN.md', 'README.md', 'SKILL.md', 'ui_kits/app/README.md'].map(async (relativePath) => {
-    const target = path.join(dir, ...relativePath.split('/'));
-    const current = await readFileOptional(target);
-    if (current === undefined) return;
-    const next = rewriteLegacyPackageReferences(current);
-    if (next !== current) await writeFile(target, next, 'utf8');
-  }));
-}
-
-function rewriteLegacyPackageReferences(text: string): string {
-  return text
-    .replaceAll('preview/colors-ui-palette.html', 'preview/colors-primary.html')
-    .replaceAll('preview/colors-node-types.html', 'preview/colors-theme-light.html and preview/colors-theme-dark.html')
-    .replaceAll('preview/typography-scale.html', 'preview/typography-specimens.html')
-    .replaceAll('preview/spacing-system.html', 'preview/spacing-tokens.html, preview/spacing-radius.html, and preview/spacing-shadows.html')
-    .replaceAll('preview/logo-variants.html', 'preview/brand-assets.html')
-    .replaceAll('ui_kits/generated_interface/index.html', 'ui_kits/app/index.html')
-    .replaceAll('ui_kits/generated_interface/', 'ui_kits/app/')
-    .replaceAll('ui_kits/generated_interface', 'ui_kits/app');
-}
-
-async function writeDefaultUiKitComponentsIfMissing(dir: string, title: string): Promise<boolean> {
-  const componentDir = path.join(dir, 'ui_kits', 'app', 'components');
-  let wroteAny = false;
-  await mkdir(componentDir, { recursive: true });
-  for (const { fileName, componentName, purpose } of defaultUiKitComponentSpecs()) {
-    const target = path.join(componentDir, fileName);
-    try {
-      const existing = await stat(target);
-      if (existing.isFile()) {
-        const current = await readFileOptional(target) ?? '';
-        if (!isReplaceableUiKitScaffold(current)) continue;
-      }
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-    await writeFile(target, renderUiKitComponent(componentName, title, purpose), 'utf8');
-    wroteAny = true;
-  }
-  return wroteAny;
-}
-
-async function hasAnyLegacyDesignSystemArtifact(dir: string): Promise<boolean> {
-  for (const artifact of LEGACY_DESIGN_SYSTEM_ARTIFACTS) {
-    try {
-      await stat(path.join(dir, ...artifact.legacyPath.split('/')));
-      return true;
-    } catch (err) {
-      if (!isAbsenceError(err)) throw err;
-    }
-  }
-  return false;
-}
-
-async function removeLegacyDesignSystemArtifacts(dir: string): Promise<void> {
-  await Promise.all(
-    LEGACY_DESIGN_SYSTEM_ARTIFACTS.map(async (artifact) => {
-      const replacementReady = await Promise.all(
-        artifact.replacementPaths.map((replacementPath) =>
-          fileExists(path.join(dir, ...replacementPath.split('/'))),
-        ),
-      );
-      if (!replacementReady.every(Boolean)) return;
-      await rm(path.join(dir, ...artifact.legacyPath.split('/')), {
-        recursive: 'removeDirectory' in artifact && artifact.removeDirectory === true,
-        force: true,
-      });
-    }),
-  );
-}
-
-async function fileExists(filePath: string): Promise<boolean> {
-  try {
-    const existing = await stat(filePath);
-    return existing.isFile();
-  } catch (err) {
-    if (isAbsenceError(err)) return false;
-    throw err;
-  }
 }
 
 async function collectDesignSystemFiles(
@@ -2271,10 +2118,6 @@ function renderUiKitComponent(name: string, title: string, purpose: string): str
 
 window.${name} = ${name};
 `;
-}
-
-function isReplaceableUiKitScaffold(text: string): boolean {
-  return Buffer.byteLength(text, 'utf8') < 700 && /od-ui-kit-[a-z-]+/u.test(text);
 }
 
 function renderAppUiKitComponent(title: string): string {
@@ -3663,21 +3506,62 @@ async function readProjectManifest(
   brandRoot: string,
   expectedId: string,
 ): Promise<DesignSystemProjectManifest | null> {
+  return (await readDesignSystemProjectManifest(brandRoot, expectedId)).manifest;
+}
+
+export async function readDesignSystemProjectManifest(
+  brandRoot: string,
+  expectedId: string,
+): Promise<DesignSystemProjectManifestRead> {
   let raw: string | undefined;
   try {
     raw = await readFileOptional(path.join(brandRoot, 'manifest.json'));
   } catch {
-    return null;
+    return { manifest: null };
   }
-  if (raw === undefined) return null;
+  if (raw === undefined) return { manifest: null };
 
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isProjectManifest(parsed, expectedId)) return null;
-    return parsed;
+    const entryIssue = readDesignSystemManifestEditorIssue(parsed);
+    if (!isProjectManifest(parsed, expectedId)) return {
+      manifest: null,
+      ...(entryIssue ? { entryIssue } : {}),
+    };
+    return { manifest: parsed };
   } catch {
-    return null;
+    return { manifest: null };
   }
+}
+
+function readDesignSystemManifestEditorIssue(value: unknown): DesignSystemEditorEntryIssue | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const editor = (value as Record<string, unknown>).editor;
+  if (editor === undefined) return undefined;
+  if (typeof editor !== 'object' || editor === null || Array.isArray(editor)) {
+    return {
+      code: 'INVALID_EDITOR_ENTRY',
+      message: 'The declared editor entry is invalid. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+    };
+  }
+  const entryFile = (editor as Record<string, unknown>).entryFile;
+  if (typeof entryFile !== 'string') {
+    return {
+      code: 'INVALID_EDITOR_ENTRY',
+      message: 'The declared editor entry is invalid. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+    };
+  }
+  if (!isSafeManifestPath(entryFile)) {
+    return {
+      code: 'UNSAFE_EDITOR_ENTRY',
+      message: 'The declared editor entry is unsafe. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+      entryFile,
+    };
+  }
+  return undefined;
 }
 
 function isProjectManifest(value: unknown, expectedId: string): value is DesignSystemProjectManifest {
@@ -3688,16 +3572,34 @@ function isProjectManifest(value: unknown, expectedId: string): value is DesignS
   if (typeof record.name !== 'string' || record.name.trim().length === 0) return false;
   if (typeof record.category !== 'string' || record.category.trim().length === 0) return false;
   if (record.description !== undefined && typeof record.description !== 'string') return false;
+  const editor = record.editor;
+  if (
+    editor !== undefined
+    && (
+      typeof editor !== 'object'
+      || editor === null
+      || Array.isArray(editor)
+      || typeof (editor as Record<string, unknown>).entryFile !== 'string'
+      || !isSafeManifestPath((editor as Record<string, unknown>).entryFile as string)
+    )
+  ) return false;
 
   const files = record.files;
   if (typeof files !== 'object' || files === null || Array.isArray(files)) return false;
   const fileRecord = files as Record<string, unknown>;
+  const optionalPath = (key: string): boolean =>
+    fileRecord[key] === undefined
+      || (typeof fileRecord[key] === 'string' && isSafeManifestPath(fileRecord[key]));
   return (
     fileRecord.design === 'DESIGN.md' &&
-    fileRecord.tokens === 'tokens.css' &&
-    (fileRecord.designTokens === undefined || fileRecord.designTokens === 'design-tokens.json') &&
-    (fileRecord.tailwind === undefined || fileRecord.tailwind === 'tailwind-v4.css') &&
-    (fileRecord.components === undefined || fileRecord.components === 'components.html')
+    typeof fileRecord.tokens === 'string' &&
+    isSafeManifestPath(fileRecord.tokens) &&
+    optionalPath('designTokens') &&
+    optionalPath('tailwind') &&
+    optionalPath('components') &&
+    optionalPath('logo') &&
+    optionalPath('index') &&
+    optionalPath('brand')
   );
 }
 

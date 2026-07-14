@@ -8,7 +8,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { isSafeId, kindFor, mimeFor, resolveProjectDir, validateProjectPath } from './projects.js';
+import {
+  isSafeId,
+  kindFor,
+  mimeFor,
+  resolveProjectDir,
+  validateProjectPath,
+  withProjectDesignSystemMutationLock,
+} from './projects.js';
 
 const VERSION_ROOT = '.file-versions';
 const VERSION_MANIFEST = 'manifest.json';
@@ -143,14 +150,16 @@ export async function withProjectFileVersionLock<T>(
 ): Promise<T> {
   const safeName = validateUserFileName(fileName);
   assertProjectAvailable(projectsRoot, projectId, metadata);
-  return withVersionFileLock(projectsRoot, projectId, safeName, () =>
-    fn({
-      safeName,
-      createVersion: (content, options = {}) =>
-        createProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
-      ensureCurrentVersion: (content, options = {}) =>
-        ensureCurrentProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
-    }),
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    withVersionFileLock(projectsRoot, projectId, safeName, () =>
+      fn({
+        safeName,
+        createVersion: (content, options = {}) =>
+          createProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+        ensureCurrentVersion: (content, options = {}) =>
+          ensureCurrentProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+      }),
+    ),
   );
 }
 
@@ -380,8 +389,10 @@ export async function createProjectFileVersion(
 ): Promise<ProjectFileVersion> {
   const safeName = validateUserFileName(fileName);
   assertProjectAvailable(projectsRoot, projectId, metadata);
-  return withVersionFileLock(projectsRoot, projectId, safeName, () =>
-    createProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    withVersionFileLock(projectsRoot, projectId, safeName, () =>
+      createProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+    ),
   );
 }
 
@@ -446,13 +457,15 @@ export async function markProjectFileVersionStoreDeleted(
   const safeName = validateUserFileName(fileName);
   if (!/\.html?$/i.test(safeName)) return;
   assertProjectAvailable(projectsRoot, projectId, metadata);
-  await withVersionFileLock(projectsRoot, projectId, safeName, async () => {
-    const state = await readVersionManifestState(projectsRoot, projectId, safeName);
-    if (state.entries.length === 0) return;
-    await writeVersionManifest(projectsRoot, projectId, safeName, state.entries, {
-      deletedAt: Date.now(),
-    });
-  });
+  await withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    withVersionFileLock(projectsRoot, projectId, safeName, async () => {
+      const state = await readVersionManifestState(projectsRoot, projectId, safeName);
+      if (state.entries.length === 0) return;
+      await writeVersionManifest(projectsRoot, projectId, safeName, state.entries, {
+        deletedAt: Date.now(),
+      });
+    }),
+  );
 }
 
 export async function renameProjectFileVersionStore(
@@ -468,61 +481,63 @@ export async function renameProjectFileVersionStore(
   if (!/\.html?$/i.test(safeFrom) || !/\.html?$/i.test(safeTo)) return;
 
   assertProjectAvailable(projectsRoot, projectId, metadata);
-  await withVersionFileLocks(projectsRoot, projectId, [safeFrom, safeTo], async () => {
-    const oldRoot = versionRootFor(projectsRoot, projectId, safeFrom);
-    const newRoot = versionRootFor(projectsRoot, projectId, safeTo);
-    try {
-      await stat(oldRoot);
-    } catch (err) {
-      if (errorCode(err) === 'ENOENT') return;
-      throw err;
-    }
-
-    const fromState = await readVersionManifestState(projectsRoot, projectId, safeFrom);
-    if (fromState.deletedAt) {
-      await rm(oldRoot, { recursive: true, force: true });
-      const toState = await readVersionManifestState(projectsRoot, projectId, safeTo);
-      if (toState.deletedAt) {
-        await rm(newRoot, { recursive: true, force: true });
-      }
-      return;
-    }
-
-    const renamedEntries = fromState.entries.map((entry) => ({ ...entry, fileName: safeTo }));
-
-    try {
-      await rename(oldRoot, newRoot);
-      await writeVersionManifest(projectsRoot, projectId, safeTo, renamedEntries);
-      return;
-    } catch (err) {
-      if (!isExistingTargetError(err)) throw err;
-    }
-
-    const existingState = await readVersionManifestState(projectsRoot, projectId, safeTo);
-    if (existingState.deletedAt) {
-      await rm(newRoot, { recursive: true, force: true });
-      await rename(oldRoot, newRoot);
-      await writeVersionManifest(projectsRoot, projectId, safeTo, renamedEntries);
-      return;
-    }
-
-    await mkdir(newRoot, { recursive: true });
-    const existingEntries = existingState.entries;
-    const existingIds = new Set(existingEntries.map((entry) => entry.id));
-    for (const entry of renamedEntries) {
-      if (existingIds.has(entry.id)) continue;
+  await withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    withVersionFileLocks(projectsRoot, projectId, [safeFrom, safeTo], async () => {
+      const oldRoot = versionRootFor(projectsRoot, projectId, safeFrom);
+      const newRoot = versionRootFor(projectsRoot, projectId, safeTo);
       try {
-        await rename(path.join(oldRoot, entry.contentPath), path.join(newRoot, entry.contentPath));
+        await stat(oldRoot);
       } catch (err) {
-        if (errorCode(err) !== 'ENOENT' && errorCode(err) !== 'EEXIST') throw err;
+        if (errorCode(err) === 'ENOENT') return;
+        throw err;
       }
-    }
-    await writeVersionManifest(projectsRoot, projectId, safeTo, [
-      ...existingEntries,
-      ...renamedEntries.filter((entry) => !existingIds.has(entry.id)),
-    ]);
-    await rm(oldRoot, { recursive: true, force: true });
-  });
+
+      const fromState = await readVersionManifestState(projectsRoot, projectId, safeFrom);
+      if (fromState.deletedAt) {
+        await rm(oldRoot, { recursive: true, force: true });
+        const toState = await readVersionManifestState(projectsRoot, projectId, safeTo);
+        if (toState.deletedAt) {
+          await rm(newRoot, { recursive: true, force: true });
+        }
+        return;
+      }
+
+      const renamedEntries = fromState.entries.map((entry) => ({ ...entry, fileName: safeTo }));
+
+      try {
+        await rename(oldRoot, newRoot);
+        await writeVersionManifest(projectsRoot, projectId, safeTo, renamedEntries);
+        return;
+      } catch (err) {
+        if (!isExistingTargetError(err)) throw err;
+      }
+
+      const existingState = await readVersionManifestState(projectsRoot, projectId, safeTo);
+      if (existingState.deletedAt) {
+        await rm(newRoot, { recursive: true, force: true });
+        await rename(oldRoot, newRoot);
+        await writeVersionManifest(projectsRoot, projectId, safeTo, renamedEntries);
+        return;
+      }
+
+      await mkdir(newRoot, { recursive: true });
+      const existingEntries = existingState.entries;
+      const existingIds = new Set(existingEntries.map((entry) => entry.id));
+      for (const entry of renamedEntries) {
+        if (existingIds.has(entry.id)) continue;
+        try {
+          await rename(path.join(oldRoot, entry.contentPath), path.join(newRoot, entry.contentPath));
+        } catch (err) {
+          if (errorCode(err) !== 'ENOENT' && errorCode(err) !== 'EEXIST') throw err;
+        }
+      }
+      await writeVersionManifest(projectsRoot, projectId, safeTo, [
+        ...existingEntries,
+        ...renamedEntries.filter((entry) => !existingIds.has(entry.id)),
+      ]);
+      await rm(oldRoot, { recursive: true, force: true });
+    }),
+  );
 }
 
 export async function ensureCurrentProjectFileVersion(
@@ -536,8 +551,10 @@ export async function ensureCurrentProjectFileVersion(
   const safeName = validateUserFileName(fileName);
   if (!/\.html?$/i.test(safeName)) return null;
   assertProjectAvailable(projectsRoot, projectId, metadata);
-  return withVersionFileLock(projectsRoot, projectId, safeName, () =>
-    ensureCurrentProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+  return withProjectDesignSystemMutationLock(projectsRoot, metadata, () =>
+    withVersionFileLock(projectsRoot, projectId, safeName, () =>
+      ensureCurrentProjectFileVersionUnlocked(projectsRoot, projectId, safeName, content, options),
+    ),
   );
 }
 

@@ -107,6 +107,8 @@ export interface DesignKit {
   host?: string;
   sourceUrl?: string;
   projectId?: string;
+  /** Package-relative self-hosted font manifest, or null when inventory proves none exists. */
+  fontManifestPath?: string | null;
   editable: boolean;
   /** True when modules can be written back to the backing project. */
   canUpload: boolean;
@@ -382,6 +384,7 @@ export function brandToKit(brand: Brand, opts: BrandKitOptions): DesignKit {
     host,
     sourceUrl: brand.sourceUrl || undefined,
     projectId,
+    fontManifestPath: 'fonts/manifest.json',
     editable: opts.editable,
     canUpload: opts.editable && Boolean(projectId),
     logoSrc: brand.logo?.primary ? asset(brand.logo.primary) : null,
@@ -517,7 +520,7 @@ export function parsedToKit(parsed: ParsedDesignMd, opts: ParsedKitOptions): Des
     avoid: parsed.imagery.avoid,
     samples: [],
   };
-  const staticUrl = !opts.editable && opts.designSystemId && opts.packageInfo?.manifest
+  const staticUrl = opts.designSystemId && opts.packageInfo?.manifest
     ? (rel: string): string => designSystemStaticUrl(opts.designSystemId!, rel)
     : null;
   const manifestFiles = opts.packageInfo?.manifest?.files;
@@ -534,10 +537,14 @@ export function parsedToKit(parsed: ParsedDesignMd, opts: ParsedKitOptions): Des
     ? firstAvailablePackageFile(opts.packageInfo, [
         'system/tokens.default.json',
         manifestFiles?.designTokens,
+        manifestFiles?.tokens,
       ])
     : null;
   const indexPath = staticUrl
-    ? firstAvailablePackageFile(opts.packageInfo, ['system/index.html'])
+    ? firstAvailablePackageFile(opts.packageInfo, ['system/index.html', manifestFiles?.index])
+    : null;
+  const logoPath = staticUrl
+    ? firstAvailablePackageFile(opts.packageInfo, [manifestFiles?.logo])
     : null;
 
   return {
@@ -547,9 +554,12 @@ export function parsedToKit(parsed: ParsedDesignMd, opts: ParsedKitOptions): Des
     description: parsed.description?.trim() || undefined,
     host: opts.host,
     projectId: opts.projectId,
+    fontManifestPath: opts.packageInfo
+      ? (hasAvailablePackageFile(opts.packageInfo, 'fonts/manifest.json') ? 'fonts/manifest.json' : null)
+      : 'fonts/manifest.json',
     editable: opts.editable,
     canUpload: opts.editable && Boolean(opts.projectId),
-    logoSrc: null,
+    logoSrc: staticUrl && logoPath ? staticUrl(logoPath) : null,
     logoAlternates: [],
     colors,
     typography,
@@ -648,10 +658,16 @@ export function useDesignKit(source: DesignKitSource): { kit: DesignKit | null; 
 
     setLoading(true);
     void (async () => {
-      // Fetch brand.json (richest) and DESIGN.md (fallback) together so the kit
-      // resolves in a single async hop — brand.json wins when it is a valid kit.
+      // A structured package manifest is authoritative about whether a full
+      // Brand contract exists. Legacy non-manifest workspaces retain the
+      // conventional brand.json probe for backwards compatibility.
+      const brandFile = packageInfo?.manifest
+        ? packageInfo.manifest.files?.brand ?? null
+        : 'brand.json';
       const [rawBrand, rawDesignMd] = await Promise.all([
-        fetchProjectFileText(projectId, 'brand.json', { cache: 'no-store', cacheBustKey: reloadKey }),
+        brandFile
+          ? fetchProjectFileText(projectId, brandFile, { cache: 'no-store', cacheBustKey: reloadKey })
+          : Promise.resolve(null),
         body != null
           ? Promise.resolve(body)
           : fetchProjectFileText(projectId, 'DESIGN.md', { cache: 'no-store', cacheBustKey: reloadKey }),

@@ -32,12 +32,18 @@ function registerRoutes(app: express.Express, staticHtml: string | null) {
     designSystems: {
       buildUserDesignSystemArchive: async () => null,
       createUserDesignSystem: async () => ({}) as never,
+      createUserDesignSystemBackup: async () => null,
       deleteUserDesignSystem: async () => false,
       ensureUserDesignSystemWorkspaceProject: async () => null,
+      inspectUserDesignSystemWorkspaceProject: async () => null,
       listAllDesignSystems: async () => [],
+      listUserDesignSystemBackups: async () => [],
       listUserDesignSystemFiles: async () => null,
-      listUserDesignSystemRevisions: async () => null,
-      prepareDesignTokenContractRebuild: async () => ({ decision: { available: false } }) as never,
+      listUserDesignSystemWorkspaceRevisions: async () => null,
+      prepareUserDesignTokenContractRebuild: async () => ({ decision: { available: false } }) as never,
+      publishUserDesignSystemWorkspaceProject: async () => null,
+      resolveUserPublishedSnapshot: async () => null,
+      restoreUserDesignSystemBackup: async () => null,
       readAvailableDesignSystem: async (id: string) => (id === 'bento' ? '# Bento' : null),
       readAvailableDesignSystemPackageInfo: async () => null,
       readAvailableDesignSystemStaticFile: async (_id: string, filePath: string) =>
@@ -48,13 +54,14 @@ function registerRoutes(app: express.Express, staticHtml: string | null) {
               updatedAt: 'Tue, 30 Jun 2026 00:00:00 GMT',
             }
           : null,
+      readDesignSystemWorkspaceFile: async () => null,
       readDesignSystemWorkspaceTextFile: async () => null,
       readUserDesignSystemFile: async () => null,
       renderDesignSystemPreview: () => '<!doctype html><title>preview</title>',
       renderDesignSystemShowcase: (id: string, body: string) =>
         `<!doctype html><title>${id} synthetic</title><main>${body}</main>`,
-      updateUserDesignSystem: async () => null,
-      updateUserDesignSystemRevisionStatus: async () => null,
+      updateUserDesignSystemDraft: async () => null,
+      updateUserDesignSystemWorkspaceRevisionStatus: async () => null,
     },
     generationJobs: {
       get: () => null,
@@ -87,6 +94,26 @@ describe('design-system showcase route', () => {
     expect(html).toContain('/api/design-systems/bento/static?path=system%2Fassets%2Flogo.svg');
     expect(html).toContain('/api/design-systems/bento/static?path=fonts%2Fdisplay.woff2&v=1');
     expect(html).not.toContain('bento synthetic');
+  });
+
+  it('rewrites relative assets when the package kit is opened through the static route', async () => {
+    const app = express();
+    registerRoutes(
+      app,
+      [
+        '<!doctype html>',
+        '<link rel="stylesheet" href="../tokens.css">',
+        '<script src="./components/App.jsx"></script>',
+      ].join(''),
+    );
+    const baseUrl = await listen(app);
+
+    const res = await fetch(`${baseUrl}/api/design-systems/bento/static?path=system%2Fkit.html`);
+    const html = await res.text();
+
+    expect(res.status).toBe(200);
+    expect(html).toContain('/api/design-systems/bento/static?path=tokens.css');
+    expect(html).toContain('/api/design-systems/bento/static?path=system%2Fcomponents%2FApp.jsx');
   });
 
   it('keeps the generated showcase fallback when no packaged kit exists', async () => {

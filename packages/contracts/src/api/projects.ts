@@ -95,6 +95,13 @@ export interface DesignSystemReviewEntry {
   agentTask?: DesignSystemReviewAgentTask;
 }
 
+export interface DesignSystemPublication {
+  designSystemId: string;
+  revisionId: string;
+  publishedPackageDigest: string;
+  promptContextDigest: string;
+}
+
 export interface ProjectMetadata {
   kind: ProjectKind;
   // `live-artifact`: the data-backed live dashboard flow (drives the
@@ -196,6 +203,10 @@ export interface ProjectMetadata {
   // Stored on design-system projects so the review overview can remember
   // which generated sections were accepted or sent back for another pass.
   designSystemReview?: Record<string, DesignSystemReviewEntry>;
+  // Server-owned identity of the immutable published user-design-system
+  // snapshot selected for this project. Normal projects resolve prompts from
+  // this exact revision instead of following the mutable publication pointer.
+  designSystemPublication?: DesignSystemPublication;
   // Stored on brand extraction projects so the Brands library, project list,
   // and design-system picker can all point back to the same source kit.
   brandId?: string;

@@ -5171,7 +5171,7 @@ function slugForTestId(value: string): string {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 }
 
-function designSystemSectionEditableFile(
+export function designSystemSectionEditableFile(
   section: DesignSystemProjectSection,
   previewFile: ProjectFile | null,
   fileByName: Map<string, ProjectFile>,

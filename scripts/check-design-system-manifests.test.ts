@@ -109,7 +109,7 @@ test("design-system project manifest schema accepts the v1 minimum shape", () =>
   }
 });
 
-test("design-system project manifest schema keeps components.html optional but fixed when declared", () => {
+test("design-system project manifest schema accepts explicit safe package asset paths", () => {
   const accepted = validateDesignSystemProjectManifest({
     schemaVersion: DESIGN_SYSTEM_PROJECT_SCHEMA_VERSION,
     id: "default",
@@ -118,27 +118,18 @@ test("design-system project manifest schema keeps components.html optional but f
     source: { type: "bundled", origin: "hand-authored" },
     files: {
       design: "DESIGN.md",
-      tokens: "tokens.css",
-      components: "components.html",
+      tokens: "colors_and_type.css",
+      components: "ui_kits/app/index.html",
+      logo: "assets/logo.svg",
+      index: "index.html",
     },
   });
   assert.equal(accepted.ok, true);
-
-  const rejected = validateDesignSystemProjectManifest({
-    schemaVersion: DESIGN_SYSTEM_PROJECT_SCHEMA_VERSION,
-    id: "default",
-    name: "Neutral Modern",
-    category: "Starter",
-    source: { type: "bundled" },
-    files: {
-      design: "DESIGN.md",
-      tokens: "tokens.css",
-      components: "preview/components.html",
-    },
-  });
-  assert.equal(rejected.ok, false);
-  if (!rejected.ok) {
-    assert.match(rejected.errors.join("\n"), /\$\.files\.components/);
+  if (accepted.ok) {
+    assert.equal(accepted.manifest.files.tokens, "colors_and_type.css");
+    assert.equal(accepted.manifest.files.components, "ui_kits/app/index.html");
+    assert.equal(accepted.manifest.files.logo, "assets/logo.svg");
+    assert.equal(accepted.manifest.files.index, "index.html");
   }
 });
 
@@ -155,9 +146,11 @@ test("design-system project manifest schema rejects path drift and unknown keys"
     },
     files: {
       design: "design.md",
-      tokens: "colors.css",
-      designTokens: "tokens.json",
-      tailwind: "tailwind.css",
+      tokens: "../colors.css",
+      designTokens: "../tokens.json",
+      tailwind: "/tmp/tailwind.css",
+      logo: "assets//logo.svg",
+      index: "../index.html",
     },
     extra: "field",
   });
@@ -171,6 +164,8 @@ test("design-system project manifest schema rejects path drift and unknown keys"
     assert.match(errors, /\$\.files\.tokens/);
     assert.match(errors, /\$\.files\.designTokens/);
     assert.match(errors, /\$\.files\.tailwind/);
+    assert.match(errors, /\$\.files\.logo/);
+    assert.match(errors, /\$\.files\.index/);
     assert.match(errors, /\$\.extra/);
   }
 });

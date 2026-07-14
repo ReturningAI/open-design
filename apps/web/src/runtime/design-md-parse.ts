@@ -27,6 +27,7 @@ export interface ParsedFont {
   family: string;
   fallbacks: string[];
   weights: number[];
+  googleFontsUrl?: string;
 }
 
 export interface ParsedVoice {
@@ -216,12 +217,13 @@ function fallbacksFromStack(line: string, family: string): string[] {
 }
 
 function familyFromLine(line: string): string {
-  const quoted = line.match(/["'“”]([^"'“”]+)["'“”]/);
-  if (quoted) return clean(quoted[1] ?? '');
   // After the bold label: `- **Display:** Family — weights …`
-  const afterLabel = line.replace(/^[-*]\s*\*\*.+?\*\*[:：]?\s*/, '');
-  const head = afterLabel.split(/—|–| - | or |\(|`/)[0] ?? '';
-  return clean(head);
+  const afterLabel = clean(line.replace(/^[-*]\s*\*\*.+?\*\*[:：]?\s*/, ''));
+  const leadingQuoted = afterLabel.match(/^["'“”]([^"'“”]+)["'“”]/);
+  const head = leadingQuoted?.[1]
+    ?? afterLabel.split(/—|–| - |\s+or\s+|\s*\/\s*|\(|\.\s+(?=[A-Z])/)[0]
+    ?? '';
+  return clean(head).replace(/\s+(?:regular|medium|semibold|bold)$/i, '').trim();
 }
 
 function parseTypography(section: Section | undefined): ParsedDesignMd['typography'] {
@@ -229,8 +231,8 @@ function parseTypography(section: Section | undefined): ParsedDesignMd['typograp
   if (!section) return out;
   const lines = section.content.split(/\r?\n/).map((l) => l.trim());
   // Shared weights line (preset format: `- **Weights:** 100, 200, …`).
-  const weightsLine = lines.find((l) => /weights?/i.test(l) && /\d{3}/.test(l));
-  const sharedWeights = weightsLine ? parseWeights(weightsLine) : [];
+  const weightsLine = lines.find((l) => /weights?|wght@/i.test(l) && /\d{3}/.test(l));
+  const sharedWeights = weightsLine ? parseWeights(weightsLine) : parseWeights(section.content);
 
   // Preset "Families" line: `- **Families:** primary=X, display=Y, mono=Z`.
   const famLine = lines.find((l) => /families?/i.test(l) && /=/.test(l));
@@ -255,7 +257,7 @@ function parseTypography(section: Section | undefined): ParsedDesignMd['typograp
     const l = label.toLowerCase();
     const role: keyof ParsedDesignMd['typography'] | null = /mono|code/.test(l)
       ? 'mono'
-      : /body|text/.test(l)
+      : /body|text|primary/.test(l)
         ? 'body'
         : /display|head|title/.test(l)
           ? 'display'
@@ -276,7 +278,81 @@ function parseTypography(section: Section | undefined): ParsedDesignMd['typograp
       weights: weights.length > 0 ? weights : sharedWeights,
     };
   }
+
+  // Prose-led packages often state one family for both display and body, then
+  // provide a plain `Font stack:` bullet instead of bold per-role labels.
+  const proseFamily = section.content.match(/\buse\s+`?([a-z][a-z0-9 ._-]*?)`?\s+for\s+both\s+display\s+and\s+body\b/i)?.[1];
+  const stack = section.content.match(/font stack:\s*`([^`]+)`/i)?.[1]
+    ?.split(',')
+    .map((part) => clean(part))
+    .filter(Boolean) ?? [];
+  const sharedFamily = clean(proseFamily ?? stack[0] ?? '');
+  const sharedFallbacks = stack.filter((part) => part.toLowerCase() !== sharedFamily.toLowerCase());
+  if (sharedFamily) {
+    if (!out.display) out.display = { family: sharedFamily, fallbacks: sharedFallbacks, weights: sharedWeights };
+    if (!out.body) out.body = { family: sharedFamily, fallbacks: sharedFallbacks, weights: sharedWeights };
+  }
+
+  const declaredFallbacks = section.content.match(/\bfallbacks?:\s*`([^`]+)`/i)?.[1]
+    ?.split(',')
+    .map((part) => clean(part))
+    .filter(Boolean) ?? [];
+  const googleFontsUrl = section.content.match(
+    /https:\/\/fonts\.googleapis\.com\/css2\?family=[^"'`\s)]+/i,
+  )?.[0];
+  const googleFamily = googleFontsUrl
+    ? decodeURIComponent(googleFontsUrl.match(/[?&]family=([^:&]+)/i)?.[1] ?? '').replace(/\+/g, ' ')
+    : '';
+  for (const role of ['display', 'body', 'mono'] as const) {
+    const font = out[role];
+    if (!font) continue;
+    out[role] = {
+      ...font,
+      fallbacks: font.fallbacks.length > 0 ? font.fallbacks : declaredFallbacks,
+      ...(googleFontsUrl && googleFamily.toLowerCase() === font.family.toLowerCase()
+        ? { googleFontsUrl }
+        : {}),
+    };
+  }
   return out;
+}
+
+function proseParagraphs(section: Section | undefined): string[] {
+  if (!section) return [];
+  return section.content
+    .split(/\r?\n\s*\r?\n/)
+    .map((paragraph) => paragraph
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0 && !/^(?:```|#|[-*]\s|\|)/.test(line))
+      .join(' '))
+    .map(clean)
+    .filter(Boolean);
+}
+
+function sectionBullets(section: Section | undefined): string[] {
+  if (!section) return [];
+  return section.content
+    .split(/\r?\n/)
+    .map((line) => line.trim().match(/^[-*]\s+(.*)$/)?.[1] ?? '')
+    .map(clean)
+    .filter(Boolean);
+}
+
+function bulletsAfterMarker(section: Section | undefined, marker: RegExp): string[] {
+  if (!section) return [];
+  const lines = section.content.split(/\r?\n/);
+  const start = lines.findIndex((line) => marker.test(clean(line.trim())));
+  if (start < 0) return [];
+  const bullets: string[] = [];
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index]!.trim();
+    if (/^#{2,6}\s/.test(line)) break;
+    const bullet = line.match(/^[-*]\s+(.*)$/)?.[1];
+    if (bullet) bullets.push(clean(bullet));
+    else if (bullets.length > 0 && line.length > 0) break;
+  }
+  return bullets;
 }
 
 function bulletsUnder(section: Section | undefined, subheading: RegExp): string[] {
@@ -297,17 +373,27 @@ function bulletsUnder(section: Section | undefined, subheading: RegExp): string[
 function labelledValue(section: Section | undefined, label: RegExp): string {
   if (!section) return '';
   for (const raw of section.content.split(/\r?\n/)) {
-    const m = raw.trim().match(/^[-*]\s*\*\*(.+?)\*\*[:：]?\s*(.*)$/);
+    const line = raw.trim();
+    const m = line.match(/^[-*]\s*\*\*(.+?)\*\*[:：]?\s*(.*)$/)
+      ?? line.match(/^[-*]\s*([^:：]+)[:：]\s*(.*)$/);
     if (m && label.test(m[1] ?? '')) return clean(m[2] ?? '');
   }
   return '';
 }
 
 function parseVoice(section: Section | undefined): ParsedVoice {
+  const adjectives = splitList(labelledValue(section, /adjective|trait|personality/i));
+  let tone = labelledValue(section, /tone|voice/i);
+  let messagingPillars = bulletsUnder(section, /pillar|messag/i);
+  const looseBullets = sectionBullets(section);
+  if (!tone) tone = proseParagraphs(section)[0] ?? looseBullets[0] ?? '';
+  if (messagingPillars.length === 0) {
+    messagingPillars = looseBullets.filter((item) => item !== tone).slice(0, 6);
+  }
   return {
-    adjectives: splitList(labelledValue(section, /adjective|trait|personality/i)),
-    tone: labelledValue(section, /tone|voice/i),
-    messagingPillars: bulletsUnder(section, /pillar|messag/i),
+    adjectives,
+    tone,
+    messagingPillars,
     vocabulary: {
       use: splitList(labelledValue(section, /^use$|use:/i)),
       avoid: splitList(labelledValue(section, /avoid/i)),
@@ -316,18 +402,19 @@ function parseVoice(section: Section | undefined): ParsedVoice {
 }
 
 function parseImagery(section: Section | undefined): ParsedImagery {
+  const avoid = splitList(labelledValue(section, /avoid/i));
   return {
-    style: labelledValue(section, /style|aesthetic/i),
+    style: labelledValue(section, /style|aesthetic/i) || proseParagraphs(section)[0] || '',
     subjects: splitList(labelledValue(section, /subject|content/i)),
     treatment: labelledValue(section, /treatment|process/i),
-    avoid: splitList(labelledValue(section, /avoid/i)),
+    avoid: avoid.length > 0 ? avoid : bulletsAfterMarker(section, /^avoid:?$/i),
   };
 }
 
 function parseLayout(section: Section | undefined): ParsedLayout {
   const explicit = new Set(['radius', 'border weight', 'spacing']);
   const radius = labelledValue(section, /radius|corner/i);
-  const borderWeight = labelledValue(section, /border|stroke/i);
+  const borderWeight = labelledValue(section, /^(?:border|border weight|stroke|stroke weight)$/i);
   const spacing = labelledValue(section, /spacing|grid|baseline/i);
   // Posture rules: explicit `### Posture rules`, else the non-token bullets.
   let postureRules = bulletsUnder(section, /posture|principle|rule/i);
@@ -392,18 +479,23 @@ function parsePreamble(preamble: string): {
 }
 
 export function parseDesignMd(body: string): ParsedDesignMd {
-  const safe = body ?? '';
+  // HTML comments carry maintainer provenance and generation hints. They are
+  // prompt context, not user-facing identity copy.
+  const safe = (body ?? '').replace(/<!--[\s\S]*?-->/g, '');
   const { frontmatter, rest } = splitFrontmatter(safe);
   const { preamble, sections } = splitDocument(rest);
   const head = parsePreamble(preamble);
 
-  const colorSection = findSection(sections, 'color', 'palette');
+  const colorSection = findSection(sections, 'color', 'palette', 'token');
   let colors = parseColors(colorSection);
   if (colors.length === 0) colors = frontmatterColors(frontmatter);
 
-  const typography = parseTypography(findSection(sections, 'typograph', 'type', 'font'));
-  const voice = parseVoice(findSection(sections, 'voice', 'tone'));
-  const imagery = parseImagery(findSection(sections, 'imagery', 'photograph', 'illustration'));
+  const typography = parseTypography(findSection(sections, 'typograph', 'font'));
+  const visualTheme = findSection(sections, 'visual theme', 'atmosphere');
+  const voice = parseVoice(findSection(sections, 'voice', 'tone') ?? visualTheme);
+  const imagery = parseImagery(
+    findSection(sections, 'imagery', 'photograph', 'illustration') ?? visualTheme,
+  );
   const layout = parseLayout(findSection(sections, 'layout', 'spacing', 'grid', 'composition'));
 
   return {

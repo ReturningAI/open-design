@@ -162,12 +162,15 @@ describe('design systems registry', () => {
       .resolves
       .toBeNull();
 
+    const metadataPath = path.join(root, 'acme-product', 'metadata.json');
+    const metadataBeforeLink = await readFile(metadataPath, 'utf8');
     const linked = await linkUserDesignSystemProject(root, created.id, 'ds-acme-product');
-    expect(linked?.projectId).toBe('ds-acme-product');
+    expect(linked?.projectId).toBeUndefined();
+    await expect(readFile(metadataPath, 'utf8')).resolves.toBe(metadataBeforeLink);
     await expect(listDesignSystems(root, { idPrefix: 'user:' }))
       .resolves
       .toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: created.id, projectId: 'ds-acme-product' }),
+        expect.objectContaining({ id: created.id }),
       ]));
 
     const updated = await updateUserDesignSystem(root, created.id, {
@@ -178,7 +181,7 @@ describe('design systems registry', () => {
 
     expect(updated?.status).toBe('published');
     expect(updated?.title).toBe('Acme Product System');
-    expect(updated?.projectId).toBe('ds-acme-product');
+    expect(updated?.projectId).toBeUndefined();
     await expect(readDesignSystem(root, created.id, { idPrefix: 'user:' }))
       .resolves
       .toContain('Published.');
@@ -194,7 +197,7 @@ describe('design systems registry', () => {
       .toBeNull();
   });
 
-  it('backfills generated files for older user design systems', async () => {
+  it('keeps file listing read-only for older user design systems', async () => {
     await mkdir(path.join(root, 'legacy'), { recursive: true });
     await writeFile(
       path.join(root, 'legacy', 'DESIGN.md'),
@@ -203,21 +206,9 @@ describe('design systems registry', () => {
 
     const files = await listUserDesignSystemFiles(root, 'user:legacy');
 
-    expect(files?.map((file) => file.path)).toEqual(
-      expect.arrayContaining([
-        'README.md',
-        'SKILL.md',
-        'context/provenance.json',
-        'colors_and_type.css',
-        'preview/colors-primary.html',
-        'ui_kits/app/components/App.jsx',
-        'ui_kits/app/components/Sidebar.jsx',
-        'ui_kits/app/components/AssistantsList.jsx',
-        'ui_kits/app/components/ChatArea.jsx',
-        'ui_kits/app/components/InputBar.jsx',
-        'ui_kits/app/components/MessageBubble.jsx',
-      ]),
-    );
+    expect(files?.map((file) => file.path)).toEqual(['DESIGN.md']);
+    await expect(readFile(path.join(root, 'legacy', 'DESIGN.md'), 'utf8'))
+      .resolves.toContain('Legacy body.');
   });
 
   it('leaves revision acceptance pending when file-change writes fail', async () => {
@@ -259,7 +250,7 @@ describe('design systems registry', () => {
       .toMatchObject({ status: 'pending' });
   });
 
-  it('migrates older review artifact names into the Claude-style package structure', async () => {
+  it('does not rewrite or delete older review artifact names on a read path', async () => {
     await mkdir(path.join(root, 'legacy', 'preview'), { recursive: true });
     await mkdir(path.join(root, 'legacy', 'ui_kits', 'generated_interface'), { recursive: true });
     await writeFile(
@@ -288,28 +279,6 @@ describe('design systems registry', () => {
 
     expect(files?.map((file) => file.path)).toEqual(
       expect.arrayContaining([
-        'preview/colors-primary.html',
-        'preview/colors-theme-light.html',
-        'preview/colors-theme-dark.html',
-        'preview/typography-specimens.html',
-        'preview/spacing-tokens.html',
-        'preview/spacing-radius.html',
-        'preview/spacing-shadows.html',
-        'preview/components-buttons.html',
-        'preview/components-inputs.html',
-        'preview/brand-assets.html',
-        'ui_kits/app/index.html',
-        'ui_kits/app/README.md',
-        'ui_kits/app/components/App.jsx',
-        'ui_kits/app/components/Sidebar.jsx',
-        'ui_kits/app/components/AssistantsList.jsx',
-        'ui_kits/app/components/ChatArea.jsx',
-        'ui_kits/app/components/InputBar.jsx',
-        'ui_kits/app/components/MessageBubble.jsx',
-      ]),
-    );
-    expect(files?.map((file) => file.path)).not.toEqual(
-      expect.arrayContaining([
         'preview/colors-ui-palette.html',
         'preview/colors-node-types.html',
         'preview/typography-scale.html',
@@ -318,7 +287,7 @@ describe('design systems registry', () => {
         'ui_kits/generated_interface/index.html',
       ]),
     );
-    await expect(readUserDesignSystemFile(root, 'user:legacy', 'ui_kits/app/index.html'))
+    await expect(readUserDesignSystemFile(root, 'user:legacy', 'ui_kits/generated_interface/index.html'))
       .resolves
       .toMatchObject({
         content: expect.stringContaining('legacy app kit'),
@@ -326,21 +295,21 @@ describe('design systems registry', () => {
     await expect(readUserDesignSystemFile(root, 'user:legacy', 'README.md'))
       .resolves
       .toMatchObject({
-        content: expect.not.stringContaining('ui_kits/generated_interface'),
+        content: expect.stringContaining('ui_kits/generated_interface'),
       });
     await expect(readUserDesignSystemFile(root, 'user:legacy', 'README.md'))
       .resolves
       .toMatchObject({
-        content: expect.stringContaining('ui_kits/app/index.html'),
+        content: expect.stringContaining('preview/typography-scale.html'),
       });
     await expect(readUserDesignSystemFile(root, 'user:legacy', 'SKILL.md'))
       .resolves
       .toMatchObject({
-        content: expect.not.stringContaining('preview/colors-ui-palette.html'),
+        content: expect.stringContaining('preview/colors-ui-palette.html'),
       });
   });
 
-  it('adds modular UI-kit components to existing app kits', async () => {
+  it('does not synthesize modular UI-kit components while listing files', async () => {
     await mkdir(path.join(root, 'legacy', 'ui_kits', 'app'), { recursive: true });
     await writeFile(
       path.join(root, 'legacy', 'DESIGN.md'),
@@ -351,26 +320,13 @@ describe('design systems registry', () => {
 
     const files = await listUserDesignSystemFiles(root, 'user:legacy');
 
-    expect(files?.map((file) => file.path)).toEqual(
-      expect.arrayContaining([
-        'ui_kits/app/components/App.jsx',
-        'ui_kits/app/components/Sidebar.jsx',
-        'ui_kits/app/components/AssistantsList.jsx',
-        'ui_kits/app/components/ChatArea.jsx',
-        'ui_kits/app/components/InputBar.jsx',
-        'ui_kits/app/components/MessageBubble.jsx',
-      ]),
-    );
+    expect(files?.map((file) => file.path)).toEqual(expect.arrayContaining([
+      'DESIGN.md',
+      'README.md',
+      'ui_kits/app/index.html',
+    ]));
     await expect(readUserDesignSystemFile(root, 'user:legacy', 'ui_kits/app/components/App.jsx'))
-      .resolves
-      .toMatchObject({
-        content: expect.stringContaining('<Sidebar'),
-      });
-    await expect(readUserDesignSystemFile(root, 'user:legacy', 'ui_kits/app/components/App.jsx'))
-      .resolves
-      .toMatchObject({
-        content: expect.stringContaining('window.App = App'),
-      });
+      .resolves.toBeNull();
   });
 
   it('does not backfill agent-managed review artifacts before the agent writes them', async () => {
@@ -512,7 +468,7 @@ describe('design systems registry', () => {
     expect(files?.map((file) => file.path)).toEqual(['DESIGN.md']);
   });
 
-  it('preserves user edits when regenerating after README deletion (read path)', async () => {
+  it('does not regenerate a deleted generated file on a read path', async () => {
     const created = await createUserDesignSystem(root, {
       title: 'Read Path Kit',
       body: '# Read Path Kit\n\n> Category: Custom\n> Surface: web\n\nBase.\n',
@@ -525,11 +481,8 @@ describe('design systems registry', () => {
     );
     await rm(path.join(dir, 'README.md'), { force: true });
 
-    // Listing files triggers ensureGeneratedDesignSystemFiles, which regenerates
-    // when README is missing. The missing README must be restored without
-    // clobbering the user's edited App.jsx.
     const files = await listUserDesignSystemFiles(root, created.id);
-    expect(files?.map((file) => file.path)).toEqual(expect.arrayContaining(['README.md']));
+    expect(files?.map((file) => file.path)).not.toEqual(expect.arrayContaining(['README.md']));
     await expect(readFile(path.join(dir, 'ui_kits', 'app', 'components', 'App.jsx'), 'utf8'))
       .resolves
       .toBe('MY CUSTOM APP');

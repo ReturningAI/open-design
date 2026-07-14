@@ -5,6 +5,7 @@ import type { Express, Response } from 'express';
 import {
   defaultScenarioPluginIdForProjectMetadata,
   type ChatSessionMode,
+  type DesignSystemPublication,
   type PluginManifest,
   type ProjectFile,
   type ProjectFileTextPreviewResponse,
@@ -32,7 +33,6 @@ import {
   deleteUserDesignSystem,
   linkUserDesignSystemProject,
   listDesignSystems,
-  propagateWorkspaceProjectRename,
 } from '../../design-systems/index.js';
 import {
   FIRST_PARTY_ATOMS,
@@ -44,7 +44,7 @@ import {
 import { connectorService } from '../../connectors/service.js';
 import type { RouteDeps } from '../../server-context.js';
 import { listSkills } from '../../skills.js';
-import { isSafeId } from '../../projects.js';
+import { isSafeId, withProjectDesignSystemMutationLock } from '../../projects.js';
 import {
   BUILT_IN_PROJECT_LOCATION_ID,
   allProjectLocations,
@@ -59,6 +59,48 @@ import { registerProjectConversationRoutes } from './conversations.js';
 import { cancelRunsOwnedBy } from './cancel-owned-runs.js';
 
 export interface RegisterProjectRoutesDeps extends RouteDeps<'db' | 'design' | 'http' | 'paths' | 'projectStore' | 'projectFiles' | 'conversations' | 'templates' | 'status' | 'events' | 'ids' | 'telemetry' | 'appConfig' | 'agents' | 'validation'> {}
+
+function sameDesignSystemPublication(
+  left: unknown,
+  right: DesignSystemPublication | null | undefined,
+): boolean {
+  if (!left || typeof left !== 'object' || Array.isArray(left) || !right) return false;
+  const candidate = left as Partial<DesignSystemPublication>;
+  return candidate.designSystemId === right.designSystemId
+    && candidate.revisionId === right.revisionId
+    && candidate.publishedPackageDigest === right.publishedPackageDigest
+    && candidate.promptContextDigest === right.promptContextDigest;
+}
+
+function stampDesignSystemPublication(
+  metadata: unknown,
+  publication: DesignSystemPublication | null,
+): Record<string, unknown> | null {
+  const next = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+    ? { ...(metadata as Record<string, unknown>) }
+    : {};
+  if (publication) next.designSystemPublication = publication;
+  else delete next.designSystemPublication;
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+function sendDesignSystemBusy(
+  res: Response,
+  sendApiError: (res: Response, status: number, code: string, message: string, data?: unknown) => unknown,
+  error: unknown,
+): boolean {
+  if (
+    !error
+    || typeof error !== 'object'
+    || !('code' in error)
+    || (error as { code?: unknown }).code !== 'DESIGN_SYSTEM_BUSY'
+  ) {
+    return false;
+  }
+  const message = error instanceof Error ? error.message : 'design system is busy';
+  sendApiError(res, 409, 'DESIGN_SYSTEM_BUSY', message);
+  return true;
+}
 
 function projectDetailResolvedDir(
   projectsRoot: string,
@@ -1565,7 +1607,7 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
         && (metadata as { intent?: unknown }).intent === 'web-clone'
         && typeof pendingPrompt === 'string'
         && /https?:\/\/\S+/i.test(pendingPrompt);
-      const projectMetadata =
+      let projectMetadata =
         metadata && typeof metadata === 'object'
           ? {
               ...metadata,
@@ -1605,6 +1647,10 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
                   projectLocationId: selectedLocationId,
                 }
               : null;
+      projectMetadata = stampDesignSystemPublication(
+        projectMetadata,
+        designSystemValidation.publication,
+      );
       const now = Date.now();
       let project;
       try {
@@ -1872,6 +1918,10 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
             notes: sourceNotes,
             sourceNotes,
           },
+        }, {
+          runtimeDataDir: ctx.paths.RUNTIME_DATA_DIR,
+          ownership: 'daemon-created',
+          draftProjectId: targetProjectId,
         });
         createdDesignSystemId = designSystem.id;
 
@@ -2009,6 +2059,8 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
   app.patch('/api/projects/:id', async (req, res) => {
     try {
       const patch = req.body || {};
+      const existingProject = getProject(db, req.params.id);
+      const existingPublication = existingProject?.metadata?.designSystemPublication;
       // baseDir / folder-import state is privileged: it's set only by the
       // import endpoint and otherwise immutable. Two failure modes to
       // guard against here:
@@ -2129,7 +2181,11 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
       if (typeof patch.customInstructions === 'string' && patch.customInstructions.length > 5000) {
         return sendApiError(res, 400, 'BAD_REQUEST', 'customInstructions exceeds 5 000 character limit');
       }
-      if (Object.prototype.hasOwnProperty.call(patch, 'designSystemId')) {
+      const changesDesignSystem = Object.prototype.hasOwnProperty.call(
+        patch,
+        'designSystemId',
+      );
+      if (changesDesignSystem) {
         const designSystemValidation = await validateProjectDesignSystemId(patch.designSystemId);
         if (!designSystemValidation.ok) {
           return sendApiError(
@@ -2140,6 +2196,42 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
           );
         }
         patch.designSystemId = designSystemValidation.id;
+        patch.metadata = stampDesignSystemPublication(
+          patch.metadata !== undefined ? patch.metadata : existingProject?.metadata,
+          designSystemValidation.publication,
+        );
+      } else if (existingPublication !== undefined) {
+        if (patch.metadata === null) {
+          return sendApiError(
+            res,
+            400,
+            'BAD_REQUEST',
+            'metadata cannot clear the project publication pin',
+          );
+        }
+        if (patch.metadata && typeof patch.metadata === 'object') {
+          if (
+            Object.prototype.hasOwnProperty.call(
+              patch.metadata,
+              'designSystemPublication',
+            )
+            && !sameDesignSystemPublication(
+              patch.metadata.designSystemPublication,
+              existingPublication,
+            )
+          ) {
+            return sendApiError(
+              res,
+              400,
+              'BAD_REQUEST',
+              'project publication pin is server-owned',
+            );
+          }
+          patch.metadata = {
+            ...patch.metadata,
+            designSystemPublication: existingPublication,
+          };
+        }
       }
       if (Object.prototype.hasOwnProperty.call(patch, 'skillId')) {
         const skillValidation = await validateProjectSkillId(patch.skillId);
@@ -2147,31 +2239,6 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
           return sendApiError(res, 400, skillValidation.code, skillValidation.message);
         }
         patch.skillId = skillValidation.id;
-      }
-      if (typeof patch.name === 'string' && patch.name.trim().length > 0) {
-        // Design-system workspace projects mirror their design system's
-        // title: the workspace ensure re-stamps the project name from the
-        // registry on every open, so a rename applied only to the project
-        // row silently reverts. Write the rename through to the design
-        // system so both records agree.
-        const existing = getProject(db, req.params.id);
-        if (existing) {
-          // Decide from the post-patch shape (updateProject merges the
-          // patch shallowly over the row), so a PATCH that also rebinds
-          // or detaches the design system only ever renames the system
-          // the project remains bound to after this request.
-          const propagation = await propagateWorkspaceProjectRename(
-            USER_DESIGN_SYSTEMS_DIR,
-            { ...existing, ...patch },
-            patch.name,
-          );
-          if (propagation === 'failed') {
-            return sendApiError(
-              res, 409, 'CONFLICT',
-              'rename could not be written through to the bound design system; project left unchanged',
-            );
-          }
-        }
       }
       const project = updateProject(db, req.params.id, patch);
       if (!project)
@@ -2186,16 +2253,20 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
 
   app.delete('/api/projects/:id', async (req, res) => {
     try {
-      // Stop any live agent run in this project before its row and directory
-      // are removed, otherwise the CLI subprocess is orphaned — it keeps
-      // billing and writes into a directory that no longer exists (#5468).
-      await cancelRunsOwnedBy(design.runs, { projectId: req.params.id });
-      dbDeleteProject(db, req.params.id);
-      await removeProjectDir(PROJECTS_DIR, req.params.id).catch(() => {});
+      const project = getProject(db, req.params.id);
+      await withProjectDesignSystemMutationLock(PROJECTS_DIR, project?.metadata, async () => {
+        // Stop any live agent run in this project before its row and directory
+        // are removed, otherwise the CLI subprocess is orphaned — it keeps
+        // billing and writes into a directory that no longer exists (#5468).
+        await cancelRunsOwnedBy(design.runs, { projectId: req.params.id });
+        dbDeleteProject(db, req.params.id);
+        await removeProjectDir(PROJECTS_DIR, req.params.id).catch(() => {});
+      });
       /** @type {import('@open-design/contracts').OkResponse} */
       const body = { ok: true };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       sendApiError(res, 400, 'BAD_REQUEST', String(err));
     }
   });
@@ -2997,6 +3068,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       const body = { folder };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       sendApiError(res, 400, 'BAD_REQUEST', String(err?.message || err));
     }
   });
@@ -3021,6 +3093,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       const body = { ok: true };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       sendApiError(res, 400, 'BAD_REQUEST', String(err?.message || err));
     }
   });
@@ -3332,12 +3405,15 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       const rawSplat = String(params[1] ?? '');
       if (rejectInternalVersionPath(res, rawSplat)) return;
       const project = getProject(db, projectId);
-      await deleteProjectFile(PROJECTS_DIR, projectId, rawSplat, project?.metadata);
-      await markProjectFileVersionStoreDeleted(PROJECTS_DIR, projectId, rawSplat, project?.metadata);
+      await withProjectDesignSystemMutationLock(PROJECTS_DIR, project?.metadata, async () => {
+        await deleteProjectFile(PROJECTS_DIR, projectId, rawSplat, project?.metadata);
+        await markProjectFileVersionStoreDeleted(PROJECTS_DIR, projectId, rawSplat, project?.metadata);
+      });
       /** @type {import('@open-design/contracts').DeleteProjectFileResponse} */
       const body = { ok: true };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       const status = err && err.code === 'ENOENT' ? 404 : 400;
       sendApiError(
         res,
@@ -3488,6 +3564,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       const body = { version };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       const status = err && err.code === 'ENOENT' ? 404 : 400;
       sendApiError(
         res,
@@ -3555,6 +3632,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       const body = { file, version, ...(versionWarning ? { versionWarning } : {}) };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       const status = err && err.code === 'ENOENT' ? 404 : 400;
       sendApiError(
         res,
@@ -3805,6 +3883,7 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
         };
         res.json(body);
       } catch (err: any) {
+        if (sendDesignSystemBusy(res, sendApiError, err)) return;
         const message = String(err?.message || err);
         if (/^invalid (source|versionSource);/u.test(message)) {
           return sendApiError(res, 400, 'BAD_REQUEST', message);
@@ -3846,24 +3925,32 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
       }
       if (rejectInternalVersionPath(res, from) || rejectInternalVersionPath(res, to)) return;
       const project = getProject(db, req.params.id);
-      const result = await renameProjectFile(
+      const result = await withProjectDesignSystemMutationLock(
         PROJECTS_DIR,
-        req.params.id,
-        from,
-        to,
         project?.metadata,
-      );
-      await renameProjectFileVersionStore(
-        PROJECTS_DIR,
-        req.params.id,
-        result.oldName,
-        result.newName,
-        project?.metadata,
+        async () => {
+          const renamed = await renameProjectFile(
+            PROJECTS_DIR,
+            req.params.id,
+            from,
+            to,
+            project?.metadata,
+          );
+          await renameProjectFileVersionStore(
+            PROJECTS_DIR,
+            req.params.id,
+            renamed.oldName,
+            renamed.newName,
+            project?.metadata,
+          );
+          return renamed;
+        },
       );
       /** @type {import('@open-design/contracts').RenameProjectFileResponse} */
       const body = result;
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       if (err?.code === 'EEXIST') {
         return sendApiError(res, 409, 'CONFLICT', String(err?.message || err));
       }
@@ -3879,12 +3966,15 @@ export function registerProjectFileRoutes(app: Express, ctx: RegisterProjectFile
     try {
       if (rejectInternalVersionPath(res, req.params.name)) return;
       const delProject = getProject(db, req.params.id);
-      await deleteProjectFile(PROJECTS_DIR, req.params.id, req.params.name, delProject?.metadata);
-      await markProjectFileVersionStoreDeleted(PROJECTS_DIR, req.params.id, req.params.name, delProject?.metadata);
+      await withProjectDesignSystemMutationLock(PROJECTS_DIR, delProject?.metadata, async () => {
+        await deleteProjectFile(PROJECTS_DIR, req.params.id, req.params.name, delProject?.metadata);
+        await markProjectFileVersionStoreDeleted(PROJECTS_DIR, req.params.id, req.params.name, delProject?.metadata);
+      });
       /** @type {import('@open-design/contracts').DeleteProjectFileResponse} */
       const body = { ok: true };
       res.json(body);
     } catch (err: any) {
+      if (sendDesignSystemBusy(res, sendApiError, err)) return;
       const status = err && err.code === 'ENOENT' ? 404 : 400;
       sendApiError(
         res,
@@ -3950,6 +4040,7 @@ export function registerProjectUploadRoutes(app: Express, ctx: RegisterProjectUp
         const body = { files: out };
         res.json(body);
       } catch (err: any) {
+        if (sendDesignSystemBusy(res, sendApiError, err)) return;
         sendApiError(res, 500, 'INTERNAL_ERROR', 'upload failed');
       }
     },

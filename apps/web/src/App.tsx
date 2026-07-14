@@ -2360,7 +2360,10 @@ function AppInner() {
         config={config}
         agents={agents}
         onBack={() => navigate({ kind: 'home', view: 'design-systems' })}
-        onOpenProject={(projectId) => void handleOpenProject(projectId)}
+        onOpenProject={(projectId, fileName, entryIssue) => {
+          if (entryIssue) setProjectOpenError(entryIssue.message);
+          void handleOpenProject(projectId, fileName);
+        }}
         onSetDefault={handleChangeDefaultDesignSystem}
         onSystemsRefresh={refreshDesignSystems}
         onProjectsRefresh={refreshProjects}

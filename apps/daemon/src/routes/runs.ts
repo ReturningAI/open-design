@@ -9,6 +9,7 @@ import {
   type ArtifactManifest,
   type ChatRunStatus,
   type ChatRunStatusResponse,
+  type DesignSystemPublication,
   type ProjectMetadata as ContractProjectMetadata,
   type RunResultPackageResponse,
 } from '@open-design/contracts';
@@ -162,6 +163,7 @@ interface ChatRun {
   designSystemRequestedId?: string | null;
   designSystemSelectionSource?: string | null;
   designSystemDigest?: string | null;
+  designSystemPublication?: DesignSystemPublication | null;
   promptCache?: {
     stablePromptHash?: string;
     hit?: boolean;
@@ -476,6 +478,10 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
     pinAssistantMessageOnRunCreate,
     reconcileAssistantMessageOnRunEnd,
   } = ctx.messages;
+  const runStatusBody = (run: ChatRun): ChatRunStatusResponse => ({
+    ...design.runs.statusBody(run),
+    designSystemPublication: run.designSystemPublication ?? null,
+  });
 
   function runToolBundleDeliveryTargetForProject(
     projectId: unknown,
@@ -1256,7 +1262,7 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
   app.get('/api/runs', (req: ApiRequest, res: ApiResponse) => {
     const { projectId, conversationId, status } = req.query;
     const runs = design.runs.list({ projectId, conversationId, status });
-    const body = { runs: runs.map(design.runs.statusBody) };
+    const body = { runs: runs.map(runStatusBody) };
     res.json(body);
   });
 
@@ -1265,7 +1271,7 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
     if (!runId) return sendApiError(res, 400, 'BAD_REQUEST', 'run id missing');
     const run = design.runs.get(runId);
     if (!run) return sendApiError(res, 404, 'NOT_FOUND', 'run not found');
-    const status = design.runs.statusBody(run);
+    const status = runStatusBody(run);
     const project = run.projectId ? toProjectRecord(getProject(db, run.projectId)) : null;
     let files: ProjectFileEntry[] = [];
     if (project) {
@@ -1351,7 +1357,7 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
     if (!runId) return sendApiError(res, 400, 'BAD_REQUEST', 'run id missing');
     const run = design.runs.get(runId);
     if (!run) return sendApiError(res, 404, 'NOT_FOUND', 'run not found');
-    res.json(design.runs.statusBody(run));
+    res.json(runStatusBody(run));
   });
 
   app.get('/api/runs/:id/events', (req: ApiRequest, res: ApiResponse) => {
@@ -1416,8 +1422,8 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
     if (!runId) return sendApiError(res, 400, 'BAD_REQUEST', 'run id missing');
     const run = design.runs.get(runId);
     if (!run) return sendApiError(res, 404, 'NOT_FOUND', 'run not found');
-    const status = await design.runs.cancel(run);
-    const body = { ok: true, run: status };
+    await design.runs.cancel(run);
+    const body = { ok: true, run: runStatusBody(run) };
     res.json(body);
   });
 
@@ -1466,6 +1472,11 @@ export function registerRunRoutes(app: Express, ctx: RegisterRunRoutesDeps) {
       ...(chatProject?.metadata ? { projectMetadata: chatProject.metadata } : {}),
     };
     const run = design.runs.create(meta);
+    try {
+      pinAssistantMessageOnRunCreate(db, run);
+    } catch (err) {
+      console.warn('[runs] message create pin failed', err);
+    }
     design.runs.stream(run, req, res);
     reconcileAssistantMessageOnRunEnd(db, design.runs, run);
     design.runs.start(run, () => startChatRun(meta, run));

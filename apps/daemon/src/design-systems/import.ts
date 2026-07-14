@@ -11,6 +11,10 @@ import {
   type DesignTokenContractReport,
 } from './token-contract.js';
 import { extractCssCustomProperties } from './token-evidence.js';
+import {
+  canonicalizeDesignSystemGitLocator,
+  registerDesignSystemOwnership,
+} from './state-store.js';
 
 export type LocalDesignSystemImportResult = {
   id: string;
@@ -26,6 +30,7 @@ export type LocalDesignSystemImportOptions = {
   source?: DesignSystemProjectSource;
   importMode?: 'normalized' | 'hybrid' | 'verbatim';
   craftApplies?: string[];
+  runtimeDataDir?: string;
 };
 
 export type DesignSystemProjectSource =
@@ -190,6 +195,24 @@ export async function importLocalDesignSystemProject(
   const copiedFonts = await copyFonts(scan.fonts, outDir);
   files.push(...copiedAssets);
   files.push(...copiedFonts);
+  if (options.runtimeDataDir) {
+    const ownership = options.source?.type === 'local'
+      ? 'external-local'
+      : options.source?.type === 'github'
+        ? 'external-github'
+        : 'daemon-created';
+    const canonicalLocator = options.source?.type === 'local'
+      ? sourceRoot
+      : options.source?.type === 'github'
+        ? canonicalizeDesignSystemGitLocator(options.source.url)
+        : undefined;
+    await registerDesignSystemOwnership({
+      runtimeDataDir: options.runtimeDataDir,
+      designSystemId: `user:${id}`,
+      ownership,
+      ...(canonicalLocator ? { canonicalLocator } : {}),
+    });
+  }
   return { id, dir: outDir, files };
 }
 

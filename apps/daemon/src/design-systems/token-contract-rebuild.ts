@@ -60,20 +60,42 @@ export async function prepareDesignTokenContractRebuild(
     };
   }
 
-  const baseDir = path.join(root, dirId);
+  return prepareDesignTokenContractRebuildFromDirectory(
+    path.join(root, dirId),
+    `user:${dirId}`,
+    options,
+  );
+}
+
+export async function prepareDesignTokenContractRebuildFromDirectory(
+  baseDir: string,
+  designSystemId: string,
+  options: PrepareOptions = {},
+): Promise<DesignTokenContractRebuildPreparation> {
+  const dirId = sanitizeDesignSystemId(designSystemId);
+  if (!dirId || !path.isAbsolute(baseDir)) {
+    return {
+      decision: unavailableDecision(
+        designSystemId,
+        options.force === true,
+        'Editable user design system id or workspace is invalid.',
+      ),
+    };
+  }
+
   const designPath = path.join(baseDir, 'DESIGN.md');
   let baseBody = '';
   try {
     const designStats = await stat(designPath);
     if (!designStats.isFile()) {
       return {
-        decision: unavailableDecision(`user:${dirId}`, options.force === true, 'Editable design system was not found.'),
+        decision: unavailableDecision(designSystemId, options.force === true, 'Editable design system was not found.'),
       };
     }
     baseBody = await readFile(designPath, 'utf8');
   } catch {
     return {
-      decision: unavailableDecision(`user:${dirId}`, options.force === true, 'Editable design system was not found.'),
+      decision: unavailableDecision(designSystemId, options.force === true, 'Editable design system was not found.'),
     };
   }
 
@@ -83,7 +105,7 @@ export async function prepareDesignTokenContractRebuild(
   if (!report) {
     return {
       decision: unavailableDecision(
-        `user:${dirId}`,
+        designSystemId,
         options.force === true,
         'No token contract quality report was found for this design system.',
         reportPath,
@@ -94,7 +116,7 @@ export async function prepareDesignTokenContractRebuild(
   const evidenceExcerpt = await readTextOptional(baseDir, manifest?.sourceFiles?.evidence ?? 'source/evidence.md');
   const sourceTokens = await readTextOptional(baseDir, manifest?.sourceFiles?.tokens ?? 'source/tokens.source.json');
   const existingRequest = await readTextOptional(baseDir, 'source/token-contract.rebuild-request.md');
-  const decision = decideRebuild(`user:${dirId}`, report, {
+  const decision = decideRebuild(designSystemId, report, {
     force: options.force === true,
     reportPath,
   });

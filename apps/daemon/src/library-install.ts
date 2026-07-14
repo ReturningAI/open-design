@@ -9,6 +9,10 @@ import path from 'node:path';
 import { isBlocked } from './linked-dirs.js';
 import { listSkills, findSkillById } from './skills.js';
 import { listDesignSystems } from './design-systems/index.js';
+import {
+  canonicalizeDesignSystemGitLocator,
+  fingerprintDesignSystemLocator,
+} from './design-systems/state-store.js';
 
 /** @typedef {{ source: 'github', url: string } | { source: 'local', path: string }} InstallTarget */
 
@@ -127,7 +131,14 @@ async function installFromGithub(url, userDir, manifest) {
     };
   }
 
-  return { ok: true, dir: dest };
+  const canonicalLocator = canonicalizeDesignSystemGitLocator(url);
+  return {
+    ok: true,
+    dir: dest,
+    sourceKind: 'external-github',
+    canonicalLocator,
+    locatorFingerprint: fingerprintDesignSystemLocator('external-github', canonicalLocator),
+  };
 }
 
 async function installFromLocal(localPath, userDir, manifest) {
@@ -177,7 +188,13 @@ async function installFromLocal(localPath, userDir, manifest) {
     return { ok: false, error: `Failed to create symlink: ${err.message}` };
   }
 
-  return { ok: true, dir: linkPath };
+  return {
+    ok: true,
+    dir: linkPath,
+    sourceKind: 'external-local',
+    canonicalLocator: realPath,
+    locatorFingerprint: fingerprintDesignSystemLocator('external-local', realPath),
+  };
 }
 
 /**

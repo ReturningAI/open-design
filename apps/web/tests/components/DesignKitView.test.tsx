@@ -40,6 +40,26 @@ afterEach(() => {
 });
 
 describe('DesignKitView iframe sandboxing', () => {
+  it('does not probe a self-hosted font manifest when package inventory declares none', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <I18nProvider initial="en">
+        <DesignKitView
+          kit={{
+            ...previewKit(),
+            projectId: 'ds-returning-ai',
+            fontManifestPath: null,
+          }}
+        />
+      </I18nProvider>,
+    );
+
+    await waitFor(() => expect(fetchMock).not.toHaveBeenCalled());
+    vi.unstubAllGlobals();
+  });
+
   it('does not let generated kit previews escape the iframe sandbox', () => {
     const { container } = render(
       <I18nProvider initial="en">

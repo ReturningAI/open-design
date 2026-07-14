@@ -7737,6 +7737,11 @@ async function runSkills(args)        { return runLibraryList('skills', args); }
 async function runCraft(args)         { return runLibraryList('craft', args); }
 
 async function runDesignSystems(args) {
+  if (args[0] === 'status') return runDesignSystemLifecycle('status', args.slice(1));
+  if (args[0] === 'sync') return runDesignSystemLifecycle('sync', args.slice(1));
+  if (args[0] === 'publish') return runDesignSystemLifecycle('publish', args.slice(1));
+  if (args[0] === 'backups') return runDesignSystemLifecycle('backups', args.slice(1));
+  if (args[0] === 'restore') return runDesignSystemLifecycle('restore', args.slice(1));
   if (args[0] === 'rename') return runDesignSystemRename(args.slice(1));
   if (args[0] === 'download') return runDesignSystemDownload(args.slice(1));
   if (args[0] === 'import-local') return runDesignSystemImportLocal(args.slice(1));
@@ -7748,6 +7753,81 @@ async function runDesignSystems(args) {
     process.exit(isDesignSystemsHelpArg(args[0]) ? 0 : 2);
   }
   return runLibraryList('design-systems', args);
+}
+
+async function runDesignSystemLifecycle(command, args) {
+  const booleanFlags = new Set([
+    ...LIBRARY_BOOLEAN_FLAGS,
+    'apply',
+    'replace-conflicts',
+    'confirm',
+  ]);
+  const flags = parseFlags(args, { string: LIBRARY_STRING_FLAGS, boolean: booleanFlags });
+  const positionals = positionalArgs(args, LIBRARY_STRING_FLAGS);
+  const id = positionals[0];
+  const backupId = positionals[1];
+  if (!id || (command === 'restore' && (!backupId || flags.confirm !== true))) {
+    const suffix = command === 'restore' ? ' <backup-id> --confirm' : '';
+    console.error(`Usage: od design-systems ${command} <id>${suffix}`);
+    process.exit(2);
+  }
+  const base = (await libraryDaemonUrl(flags)).replace(/\/$/, '');
+  const encodedId = encodeURIComponent(id);
+  let url = `${base}/api/design-systems/${encodedId}/${command}`;
+  let method = 'GET';
+  let body;
+  if (command === 'sync') {
+    url = `${base}/api/design-systems/${encodedId}/refresh`;
+    method = 'POST';
+    body = {
+      apply: flags.apply === true,
+      ...(flags['replace-conflicts'] === true ? { replaceConflicts: true } : {}),
+    };
+  } else if (command === 'publish') {
+    method = 'POST';
+  } else if (command === 'restore') {
+    method = 'POST';
+    body = { backupId, confirm: true };
+  }
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method,
+      ...(body ? {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      } : {}),
+    });
+  } catch (error) {
+    surfaceFetchError(error, base);
+    process.exit(3);
+  }
+  const raw = await resp.text();
+  let data;
+  try { data = raw ? JSON.parse(raw) : {}; } catch { data = { raw }; }
+  if (!resp.ok) {
+    const code = data?.error?.code;
+    process.stderr.write(JSON.stringify(data) + '\n');
+    if (resp.status === 404) process.exit(4);
+    if (code === 'DESIGN_SYSTEM_CONFLICT') process.exit(2);
+    process.exit(5);
+  }
+  if (flags.json) process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+  else if (command === 'status') console.log(JSON.stringify(data.status, null, 2));
+  else if (command === 'sync') {
+    const action = data.applied ? 'applied' : 'dry-run';
+    console.log(`[design-systems] sync ${action}: ${data.status?.sync?.status ?? 'unknown'}`);
+    for (const conflict of data.status?.sync?.conflicts ?? []) console.log(`  conflict: ${conflict}`);
+  } else if (command === 'publish') {
+    console.log(`[design-systems] published ${data.published?.revisionId ?? id}`);
+    console.log(`  package: ${data.published?.publishedPackageDigest ?? 'unknown'}`);
+    console.log(`  prompt: ${data.published?.promptContextDigest ?? 'unknown'}`);
+  } else if (command === 'backups') {
+    for (const backup of data.backups ?? []) console.log(`${backup.id}\t${backup.createdAt}\tverified`);
+  } else if (command === 'restore') {
+    console.log(`[design-systems] restored ${data.restored?.backupId ?? backupId}`);
+  }
+  if (command === 'sync' && (data.status?.sync?.conflicts?.length ?? 0) > 0) process.exit(2);
 }
 
 // od design-systems download <id> [--out <path>] [--json] [--daemon-url <url>]

@@ -264,8 +264,6 @@ import {
   createUserDesignSystem,
   deleteUserDesignSystem,
   digestDesignSystemContext,
-  LEGACY_DESIGN_SYSTEM_ARTIFACTS,
-  linkUserDesignSystemProject,
   listDesignSystems,
   listUserDesignSystemFiles,
   listUserDesignSystemRevisions,
@@ -274,12 +272,13 @@ import {
   readDesignSystemStaticFile,
   readUserDesignSystemFile,
   resolveDesignSystemAssets,
+  resolveDesignSystemPromptContextFromPackageRoot,
   updateUserDesignSystem,
   updateUserDesignSystemRevisionStatus,
 } from './design-systems/index.js';
 import { createDesignSystemGenerationJobStore } from './design-systems/generation-jobs.js';
 import { createDesignSystemServerServices } from './design-systems/server-services.js';
-import { prepareDesignTokenContractRebuild } from './design-systems/token-contract-rebuild.js';
+import { withDesignSystemMutationLock } from './design-systems/state-store.js';
 import { registerBrandRoutes } from './brand-routes.js';
 import {
   applyDiffReviewDecisionToCwd,
@@ -496,6 +495,7 @@ import {
   resolveProjectFilePath,
   writeProjectFile,
   reconcileHtmlArtifactManifest,
+  withProjectDesignSystemMutationLock,
 } from './projects.js';
 import { validateArtifactManifestInput } from './artifacts/manifest.js';
 import { ArtifactPublicationBlockedError } from './artifacts/publication-guard.js';
@@ -870,9 +870,6 @@ for (const dir of [USER_SKILLS_DIR, USER_DESIGN_SYSTEMS_DIR, BRANDS_DIR, USER_DE
 }
 fs.mkdirSync(CRITIQUE_ARTIFACTS_DIR, { recursive: true });
 const orbitService = new OrbitService(RUNTIME_DATA_DIR);
-const designSystemGenerationJobs = createDesignSystemGenerationJobStore({
-  root: USER_DESIGN_SYSTEMS_DIR,
-});
 let routineService = null;
 
 // In-memory OAuth state cache. Lives for the daemon process's lifetime.
@@ -1845,11 +1842,31 @@ function uniqueUploadFileName(uploadDir, safeName, reserved) {
 }
 
 function handleProjectUpload(req, res, next) {
-  projectUpload.array('files', 12)(req, res, (err) => {
-    if (err) {
-      return sendMulterError(res, err);
+  const metadata = projectMetadataLookup?.(req.params.id) ?? null;
+  void withProjectDesignSystemMutationLock(PROJECTS_DIR, metadata, () =>
+    new Promise<void>((resolve) => {
+      let settled = false;
+      const release = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      res.once('finish', release);
+      res.once('close', release);
+      projectUpload.array('files', 12)(req, res, (err) => {
+        if (err) {
+          sendMulterError(res, err);
+          return;
+        }
+        next();
+      });
+    }),
+  ).catch((err) => {
+    if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+      sendApiError(res, 409, 'DESIGN_SYSTEM_BUSY', String(err.message || err));
+      return;
     }
-    next();
+    sendMulterError(res, err);
   });
 }
 
@@ -2088,9 +2105,11 @@ export async function startServer({
     });
   }
 
+  const db = openDatabase(PROJECT_ROOT, { dataDir: RUNTIME_DATA_DIR });
   const designSystemServices = createDesignSystemServerServices({
+    db,
     roots: { SKILL_ROOTS, DESIGN_TEMPLATE_ROOTS, ALL_SKILL_LIKE_ROOTS },
-    paths: { PROJECTS_DIR, DESIGN_SYSTEMS_DIR, USER_DESIGN_SYSTEMS_DIR },
+    paths: { RUNTIME_DATA_DIR, PROJECTS_DIR, DESIGN_SYSTEMS_DIR, USER_DESIGN_SYSTEMS_DIR },
     skills: { listSkills, findSkillById },
     designSystems: {
       listDesignSystems,
@@ -2099,11 +2118,10 @@ export async function startServer({
       readDesignSystemStaticFile,
       listUserDesignSystemFiles,
       readUserDesignSystemFile,
-      linkUserDesignSystemProject,
-      LEGACY_DESIGN_SYSTEM_ARTIFACTS,
     },
     projects: {
       getProject,
+      listProjects,
       insertProject,
       updateProject,
       readProjectFile,
@@ -2114,19 +2132,45 @@ export async function startServer({
     },
   });
   const {
+    createUserDesignSystemBackup,
+    createUserDesignSystemWorkspaceRevision,
     ensureUserDesignSystemWorkspaceProject,
+    inspectUserDesignSystemWorkspaceProject,
     isProjectUsableDesignSystem,
     listAllDesignSystems,
     listAllDesignTemplates,
     listAllSkillLikeEntries,
     listAllSkills,
+    listUserDesignSystemBackups,
+    listUserDesignSystemWorkspaceRevisions,
     readAvailableDesignSystem,
     readAvailableDesignSystemPackageInfo,
     readAvailableDesignSystemStaticFile,
+    readDesignSystemWorkspaceFile,
     readDesignSystemWorkspaceTextFile,
+    readUserDesignSystemDraft,
+    prepareUserDesignTokenContractRebuild,
+    publishUserDesignSystemWorkspaceProject,
+    resolveUserPublishedSnapshot,
+    resolveUserPublishedRevisionSnapshot,
+    restoreUserDesignSystemBackup,
+    updateUserDesignSystemDraft,
+    updateUserDesignSystemWorkspaceRevisionStatus,
     validateProjectDesignSystemId,
     validateProjectSkillId,
   } = designSystemServices;
+  const designSystemGenerationJobs = createDesignSystemGenerationJobStore({
+    root: USER_DESIGN_SYSTEMS_DIR,
+    createDesignSystem: (root, input) => createUserDesignSystem(root, input, {
+      runtimeDataDir: RUNTIME_DATA_DIR,
+      ownership: 'daemon-created',
+    }),
+    readDesignSystem: (_root, id) => readUserDesignSystemDraft(db, id),
+    createRevision: (_root, id, input) =>
+      createUserDesignSystemWorkspaceRevision(db, id, input),
+    withMutationLock: (designSystemId, operation) =>
+      withDesignSystemMutationLock(RUNTIME_DATA_DIR, designSystemId, operation),
+  });
 
   // Chrome may strip the port from the Origin header on same-origin GET
   // requests. Only use this as a fallback for safe, idempotent GET requests;
@@ -2236,7 +2280,6 @@ export async function startServer({
     }
     next();
   });
-  const db = openDatabase(PROJECT_ROOT, { dataDir: RUNTIME_DATA_DIR });
   // Restore paired browser-extension origins into the in-memory allowlist the
   // /api origin middleware above consults, so a paired clipper survives daemon
   // restarts without re-pairing.
@@ -2975,14 +3018,12 @@ export async function startServer({
       listAllDesignTemplates,
       listAllSkillLikeEntries,
       listAllDesignSystems,
+      listUserDesignSystemBackups,
       mimeFor,
     },
     tokenContractRebuild: {
       maybeStartForImportedDesignSystem: async (designSystemId) => {
-        const preparation = await prepareDesignTokenContractRebuild(
-          USER_DESIGN_SYSTEMS_DIR,
-          designSystemId,
-        );
+        const preparation = await prepareUserDesignTokenContractRebuild(db, designSystemId);
         if (!preparation.revision) return { decision: preparation.decision };
         const job = designSystemGenerationJobs.rebuildTokenContract({
           designSystemId,
@@ -3001,21 +3042,28 @@ export async function startServer({
     designSystems: {
       buildUserDesignSystemArchive,
       createUserDesignSystem,
+      createUserDesignSystemBackup,
       deleteUserDesignSystem,
       ensureUserDesignSystemWorkspaceProject,
+      inspectUserDesignSystemWorkspaceProject,
       listAllDesignSystems,
+      listUserDesignSystemBackups,
       listUserDesignSystemFiles,
-      listUserDesignSystemRevisions,
-      prepareDesignTokenContractRebuild,
+      listUserDesignSystemWorkspaceRevisions,
+      prepareUserDesignTokenContractRebuild,
+      publishUserDesignSystemWorkspaceProject,
+      resolveUserPublishedSnapshot,
+      restoreUserDesignSystemBackup,
       readAvailableDesignSystem,
       readAvailableDesignSystemPackageInfo,
       readAvailableDesignSystemStaticFile,
+      readDesignSystemWorkspaceFile,
       readDesignSystemWorkspaceTextFile,
       readUserDesignSystemFile,
       renderDesignSystemPreview,
       renderDesignSystemShowcase,
-      updateUserDesignSystem,
-      updateUserDesignSystemRevisionStatus,
+      updateUserDesignSystemDraft,
+      updateUserDesignSystemWorkspaceRevisionStatus,
     },
     generationJobs: designSystemGenerationJobs,
   });
@@ -3451,6 +3499,27 @@ export async function startServer({
     projectFiles: projectFileDeps,
   });
 
+  const isDesignSystemPublication = (value) => value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof value.designSystemId === 'string'
+    && value.designSystemId.startsWith('user:')
+    && typeof value.revisionId === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value.revisionId)
+    && value.revisionId !== '.'
+    && value.revisionId !== '..'
+    && typeof value.publishedPackageDigest === 'string'
+    && /^[a-f0-9]{64}$/u.test(value.publishedPackageDigest)
+    && typeof value.promptContextDigest === 'string'
+    && /^[a-f0-9]{64}$/u.test(value.promptContextDigest);
+
+  const designSystemPublicationFromManifest = (manifest) => ({
+    designSystemId: manifest.designSystemId,
+    revisionId: manifest.revisionId,
+    publishedPackageDigest: manifest.publishedPackageDigest,
+    promptContextDigest: manifest.promptContextDigest,
+  });
+
   const composeDaemonSystemPrompt = async ({
     agentId,
     projectId,
@@ -3770,22 +3839,102 @@ export async function startServer({
     let designSystemCraftExemptions = [];
     let activeDesignSystemId = null;
     let designSystemDigest = null;
-    if (effectiveDesignSystemId) {
-      let systems = await listAllDesignSystems();
-      let summary = systems.find((s) => s.id === effectiveDesignSystemId);
-      if (summary?.source === 'user') {
-        await ensureUserDesignSystemWorkspaceProject(db, effectiveDesignSystemId);
-        systems = await listAllDesignSystems();
-        summary = systems.find((s) => s.id === effectiveDesignSystemId);
+    let designSystemPublication = null;
+    const storedPublication = project?.metadata?.designSystemPublication;
+    let projectPublication = null;
+    if (project && project?.metadata?.importedFrom !== 'design-system') {
+      if (storedPublication !== undefined) {
+        if (!isDesignSystemPublication(storedPublication)) {
+          throw new Error('project design-system publication pin is invalid');
+        }
+        projectPublication = storedPublication;
+        if (projectPublication.designSystemId !== project.designSystemId) {
+          throw new Error('project publication pin design-system mismatch');
+        }
       }
+      if (
+        typeof project.designSystemId === 'string'
+        && project.designSystemId.startsWith('user:')
+        && !projectPublication
+      ) {
+        throw new Error('project design-system publication pin is required');
+      }
+    }
+    if (effectiveDesignSystemId) {
+      const systems = await listAllDesignSystems();
+      const summary = systems.find((s) => s.id === effectiveDesignSystemId);
       const editingOwnDraftDesignSystem =
         project?.metadata?.importedFrom === 'design-system'
         && project.designSystemId === effectiveDesignSystemId;
       designSystemTitle = summary?.title;
-      if (summary && (isProjectUsableDesignSystem(summary) || editingOwnDraftDesignSystem)) {
-        const workspaceBody = await readDesignSystemWorkspaceTextFile(db, summary, 'DESIGN.md');
+      if (summary?.source === 'user') {
+        const selected = editingOwnDraftDesignSystem
+          ? await (async () => {
+              const workspace = await ensureUserDesignSystemWorkspaceProject(
+                db,
+                effectiveDesignSystemId,
+              );
+              if (!workspace) return null;
+              const workspaceRoot = resolveProjectDir(
+                PROJECTS_DIR,
+                workspace.project.id,
+                workspace.project.metadata,
+              );
+              return resolveDesignSystemPromptContextFromPackageRoot(
+                effectiveDesignSystemId,
+                workspace.project.name ?? summary.title ?? effectiveDesignSystemId,
+                workspaceRoot,
+              );
+            })()
+          : project
+            ? await (async () => {
+                if (!projectPublication) {
+                  throw new Error('project design-system publication pin is required');
+                }
+                if (projectPublication.designSystemId !== effectiveDesignSystemId) {
+                  throw new Error('project publication pin design-system mismatch');
+                }
+                const snapshot = await resolveUserPublishedRevisionSnapshot(
+                  effectiveDesignSystemId,
+                  projectPublication.revisionId,
+                );
+                if (
+                  snapshot.manifest.publishedPackageDigest
+                    !== projectPublication.publishedPackageDigest
+                  || snapshot.manifest.promptContextDigest
+                    !== projectPublication.promptContextDigest
+                ) {
+                  throw new Error('project publication pin digest mismatch');
+                }
+                designSystemPublication = projectPublication;
+                return snapshot.prompt;
+              })()
+            : await resolveUserPublishedSnapshot(db, effectiveDesignSystemId).then(
+                (snapshot) => {
+                  if (!snapshot) return null;
+                  designSystemPublication = designSystemPublicationFromManifest(
+                    snapshot.manifest,
+                  );
+                  return snapshot.prompt;
+                },
+              );
+        if (selected) {
+          designSystemTitle = selected.title;
+          designSystemBody = selected.body;
+          designSystemUsageMd = selected.usageMd;
+          designSystemTokensCss = selected.tokensCss;
+          designSystemComponentsManifest = selected.componentsManifest;
+          designSystemFixtureHtml = selected.fixtureHtml;
+          designSystemPullIndex = selected.pullIndex;
+          designSystemImportMode = selected.importMode;
+          designSystemCraftApplies = Array.isArray(selected.craftApplies) ? selected.craftApplies : [];
+          designSystemCraftExemptions = Array.isArray(selected.craftExemptions) ? selected.craftExemptions : [];
+          activeDesignSystemId = effectiveDesignSystemId;
+          designSystemDigest = selected.digest;
+        }
+      } else if (summary && isProjectUsableDesignSystem(summary)) {
         const registryBody = await readAvailableDesignSystem(effectiveDesignSystemId);
-        designSystemBody = (workspaceBody ?? registryBody) ?? undefined;
+        designSystemBody = registryBody ?? undefined;
         // Single seam: env gate + built-in→user-installed fallback chain
         // live together inside `resolveDesignSystemAssets` so the whole
         // server-side asset-resolution path can be tested end-to-end
@@ -4041,6 +4190,7 @@ export async function startServer({
         requestedId: effectiveDesignSystemId,
         source: activeDesignSystemId ? designSystemSelection.source : 'none',
         digest: designSystemDigest,
+        publication: designSystemPublication,
       },
       promptTelemetryParts: {
         skillPrompt: skillBody ?? '',
@@ -4526,6 +4676,7 @@ export async function startServer({
     run.designSystemRequestedId = designSystemSelection?.requestedId ?? null;
     run.designSystemSelectionSource = designSystemSelection?.source ?? 'none';
     run.designSystemDigest = designSystemSelection?.digest ?? null;
+    run.designSystemPublication = designSystemSelection?.publication ?? null;
 
     // Make skill side files reachable through three layers, in order of
     // preference. The skill preamble emitted by `withSkillRootPreamble()`

@@ -24,6 +24,10 @@ import { importGitHubDesignSystemProject } from '../design-systems/github-import
 import { importShadcnDesignSystemProject } from '../design-systems/shadcn-import.js';
 import { renderDesignSystemPreview } from '../design-systems/preview.js';
 import { renderDesignSystemShowcase } from '../design-systems/showcase.js';
+import {
+  registerDesignSystemOwnership,
+  withDesignSystemMutationLock,
+} from '../design-systems/state-store.js';
 import { listPromptTemplates, readPromptTemplate } from '../media/prompt-templates.js';
 import { readAppConfig } from '../app-config.js';
 import { installFromTarget, uninstallById } from '../library-install.js';
@@ -659,6 +663,20 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
       if (!designSystem) {
         return res.status(500).json({ error: `installed design system was not found in catalog: ${result.dir}` });
       }
+      if (
+        (result.sourceKind !== 'external-local' && result.sourceKind !== 'external-github')
+        || typeof result.canonicalLocator !== 'string'
+        || typeof result.locatorFingerprint !== 'string'
+      ) {
+        return res.status(500).json({ error: 'design system install did not return ownership provenance' });
+      }
+      await registerDesignSystemOwnership({
+        runtimeDataDir: RUNTIME_DATA_DIR,
+        designSystemId: userDesignSystemCatalogId(designSystemId),
+        ownership: result.sourceKind,
+        canonicalLocator: result.canonicalLocator,
+        locatorFingerprint: result.locatorFingerprint,
+      });
       res.json({ designSystem });
     } catch (err: any) {
       res.status(500).json({ error: String(err) });
@@ -712,6 +730,8 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
         ...(importMode ? { importMode } : {}),
         ...(craftApplies ? { craftApplies } : {}),
         reservedIds: designSystemDirIdsFromCatalog(before),
+        runtimeDataDir: RUNTIME_DATA_DIR,
+        source: { type: 'local', path: sourceRoot },
       });
       const systems = await listAllDesignSystems();
       const designSystem = findUserDesignSystemInCatalog(systems, result.id);
@@ -755,6 +775,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           ...(importMode ? { importMode } : {}),
           ...(craftApplies ? { craftApplies } : {}),
           reservedIds: designSystemDirIdsFromCatalog(before),
+          runtimeDataDir: RUNTIME_DATA_DIR,
         },
       );
       const systems = await listAllDesignSystems();
@@ -801,6 +822,7 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
           ...(importMode ? { importMode } : {}),
           ...(craftApplies ? { craftApplies } : {}),
           reservedIds: designSystemDirIdsFromCatalog(before),
+          runtimeDataDir: RUNTIME_DATA_DIR,
         },
       );
       const systems = await listAllDesignSystems();
@@ -828,15 +850,22 @@ export function registerStaticResourceRoutes(app: Express, ctx: RegisterStaticRe
       return next();
     }
     try {
-      const result = await uninstallById(
-        req.params.id,
-        USER_DESIGN_SYSTEMS_DIR,
-        DESIGN_SYSTEMS_DIR,
-        'design-system',
+      const result = await withDesignSystemMutationLock(
+        RUNTIME_DATA_DIR,
+        userDesignSystemCatalogId(req.params.id),
+        () => uninstallById(
+          req.params.id,
+          USER_DESIGN_SYSTEMS_DIR,
+          DESIGN_SYSTEMS_DIR,
+          'design-system',
+        ),
       );
       if (!result.ok) return res.status(result.status || 400).json({ error: result.error });
       res.json({ ok: true });
     } catch (err: any) {
+      if (err?.code === 'DESIGN_SYSTEM_BUSY') {
+        return sendApiError(res, 409, 'DESIGN_SYSTEM_BUSY', err.message);
+      }
       res.status(500).json({ error: String(err) });
     }
   });

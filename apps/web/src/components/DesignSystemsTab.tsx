@@ -10,6 +10,10 @@ import {
 } from '../analytics/events';
 import type { DesignSystemEditClickProps } from '@open-design/contracts/analytics';
 import type {
+  DesignSystemBackupSummary,
+  DesignSystemOperationalStatus,
+} from '@open-design/contracts';
+import type {
   TrackingDesignSystemStatusAction,
   TrackingDesignSystemStatusValue,
 } from '@open-design/contracts/analytics';
@@ -22,9 +26,16 @@ import {
 import { takeDesignSystemFocus } from '../runtime/brands';
 import {
   deleteDesignSystemDraft,
+  createDesignSystemBackup,
   fetchDesignSystem,
+  fetchDesignSystemBackups,
+  fetchDesignSystemStatus,
+  fetchProjectFiles,
   fetchProjectFileText,
+  publishDesignSystemDraft,
   projectRawUrl,
+  refreshDesignSystemDraft,
+  restoreDesignSystemBackup,
   updateDesignSystemDraft,
 } from '../providers/registry';
 import { downloadDesignSystemArchive, downloadProjectArchive } from '../runtime/exports';
@@ -836,12 +847,20 @@ function SystemRowPaletteLogo({ system }: { system: DesignSystemSummary }) {
   );
 }
 
-// Resolve a system's own logo from its backing project's brand.json
-// (`logo.primary`), exactly mirroring how the detail kit loads it via
-// `useDesignKit`. The list row can't use `/api/brands/:id/logo` because the row
-// only knows the *design-system* id, which differs from the brand id the brands
-// route expects. Returns `undefined` while the fetch is in flight, `null` when
-// the project has no logo, or the raw URL string.
+function primaryLogoPath(rawBrand: string | null): string | null {
+  if (!rawBrand) return null;
+  try {
+    const data = JSON.parse(rawBrand) as { logo?: { primary?: unknown } };
+    const candidate = data?.logo?.primary;
+    return typeof candidate === 'string' && candidate.trim() ? candidate.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Resolve the row logo without speculative missing-file requests. Structured
+// package manifests declare their logo or Brand contract; legacy workspaces are
+// probed only when the project file inventory proves brand.json exists.
 function useProjectLogoSrc(projectId: string | undefined): string | null | undefined {
   const [src, setSrc] = useState<string | null | undefined>(projectId ? undefined : null);
   useEffect(() => {
@@ -851,19 +870,36 @@ function useProjectLogoSrc(projectId: string | undefined): string | null | undef
     }
     let cancelled = false;
     setSrc(undefined);
-    void fetchProjectFileText(projectId, 'brand.json', { cache: 'no-store' }).then((raw) => {
-      if (cancelled) return;
-      let primary: string | null = null;
-      if (raw) {
+    void (async () => {
+      const files = await fetchProjectFiles(projectId);
+      const available = new Set(files.flatMap((file) => [file.name, file.path].filter((value): value is string => Boolean(value))));
+      if (available.has('manifest.json')) {
+        const rawManifest = await fetchProjectFileText(projectId, 'manifest.json', { cache: 'no-store' });
         try {
-          const data = JSON.parse(raw) as { logo?: { primary?: unknown } };
-          const candidate = data?.logo?.primary;
-          if (typeof candidate === 'string' && candidate.trim()) primary = candidate.trim();
+          const manifest = JSON.parse(rawManifest ?? '') as {
+            files?: { brand?: unknown; logo?: unknown };
+          };
+          const brandPath = manifest.files?.brand;
+          if (typeof brandPath === 'string' && available.has(brandPath)) {
+            const rawBrand = await fetchProjectFileText(projectId, brandPath, { cache: 'no-store' });
+            const logoPath = primaryLogoPath(rawBrand);
+            return logoPath ? projectRawUrl(projectId, logoPath) : null;
+          }
+          const logoPath = manifest.files?.logo;
+          return typeof logoPath === 'string' && available.has(logoPath)
+            ? projectRawUrl(projectId, logoPath)
+            : null;
         } catch {
-          // Not a valid brand.json (e.g. a non-brand "Create"d system) — no logo.
+          return null;
         }
       }
-      setSrc(primary ? projectRawUrl(projectId, primary) : null);
+      if (!available.has('brand.json')) return null;
+      const rawBrand = await fetchProjectFileText(projectId, 'brand.json', { cache: 'no-store' });
+      const logoPath = primaryLogoPath(rawBrand);
+      return logoPath ? projectRawUrl(projectId, logoPath) : null;
+    })().then((resolved) => {
+      if (cancelled) return;
+      setSrc(resolved);
     });
     return () => {
       cancelled = true;
@@ -1019,6 +1055,7 @@ function DesignSystemDetail({
 
   const host = designSystemLogoHost(system) || undefined;
   const projectId = detail?.projectId ?? system.projectId;
+  const kitProjectId = detailResolved ? projectId : undefined;
 
   // Direct in-panel DS edits (E3 / §3.6). All carry edit_surface=direct_module
   // + artifact_kind=design_system + the DS id so "edit depth" drills down.
@@ -1040,7 +1077,7 @@ function DesignSystemDetail({
   const { kit } = useDesignKit({
     designSystemId: system.id,
     title: system.title,
-    projectId,
+    projectId: kitProjectId,
     body: detail?.body,
     packageInfo: detail?.packageInfo,
     swatches: system.swatches,
@@ -1163,6 +1200,14 @@ function DesignSystemDetail({
           badgeSlot={badgeSlot}
           actionsSlot={actionsSlot}
           showCover={false}
+          topSlot={isUser ? (
+            <DesignSystemLifecycle
+              key={`${system.id}:${system.updatedAt ?? ''}:${system.status ?? ''}`}
+              designSystemId={system.id}
+              onSystemsRefresh={onSystemsRefresh}
+              onActionFeedback={onActionFeedback}
+            />
+          ) : null}
           onEditClick={emitEditClick}
           noticeSlot={
             downloadFailed ? (
@@ -1179,6 +1224,345 @@ function DesignSystemDetail({
       )}
     </div>
   );
+}
+
+type LifecycleAction = 'check' | 'refresh' | 'replace' | 'publish' | 'backup' | 'restore';
+
+function DesignSystemLifecycle({
+  designSystemId,
+  onSystemsRefresh,
+  onActionFeedback,
+}: {
+  designSystemId: string;
+  onSystemsRefresh?: () => Promise<void> | void;
+  onActionFeedback: (tone: DesignKitActionFeedbackTone, message: string) => void;
+}) {
+  const [status, setStatus] = useState<DesignSystemOperationalStatus | null>(null);
+  const [backups, setBackups] = useState<DesignSystemBackupSummary[]>([]);
+  const [resolved, setResolved] = useState(false);
+  const [busy, setBusy] = useState<LifecycleAction | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<'replace' | 'restore' | null>(null);
+
+  async function loadLifecycle() {
+    const [nextStatus, nextBackups] = await Promise.all([
+      fetchDesignSystemStatus(designSystemId),
+      fetchDesignSystemBackups(designSystemId),
+    ]);
+    setStatus(nextStatus);
+    setBackups(nextBackups);
+    return nextStatus;
+  }
+
+  useEffect(() => {
+    let cancelled = false;
+    void Promise.all([
+      fetchDesignSystemStatus(designSystemId),
+      fetchDesignSystemBackups(designSystemId),
+    ]).then(([nextStatus, nextBackups]) => {
+      if (cancelled) return;
+      setStatus(nextStatus);
+      setBackups(nextBackups);
+      setResolved(true);
+    }).catch(() => {
+      if (!cancelled) setResolved(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [designSystemId]);
+
+  if (!status) {
+    return resolved ? null : (
+      <section className={`${styles.lifecycle} ${styles.lifecycleLoading}`} aria-busy="true">
+        <SkeletonBlock className={`${styles.skeletonLine} ${styles.lifecycleSkeletonTitle}`} />
+        <SkeletonBlock className={`${styles.skeletonLine} ${styles.lifecycleSkeletonBody}`} />
+      </section>
+    );
+  }
+
+  const publishedIsCurrent = status.published?.publishedPackageDigest === status.draftPackageDigest;
+  const state = lifecycleState(status.sync.status, publishedIsCurrent);
+  const latestBackup = backups[0] ?? null;
+  const hasConflict = status.sync.conflicts.length > 0;
+
+  async function runAction(action: LifecycleAction, operation: () => Promise<void>) {
+    if (busy) return;
+    setBusy(action);
+    setError(null);
+    try {
+      await operation();
+      setConfirm(null);
+    } catch (actionError) {
+      const message = actionError instanceof Error ? actionError.message : String(actionError);
+      const label = action === 'backup' ? 'Backup failed' : 'Action failed';
+      setError(`${label}: ${message}`);
+      onActionFeedback('error', `${label}: ${message}`);
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function refresh(request: { apply: boolean; replaceConflicts?: boolean }, action: LifecycleAction) {
+    await runAction(action, async () => {
+      const result = await refreshDesignSystemDraft(designSystemId, request);
+      if (!result) throw new Error('No refresh result returned');
+      setStatus(result.status);
+      setBackups(await fetchDesignSystemBackups(designSystemId));
+      onActionFeedback('success', request.apply ? 'Draft refreshed' : 'Update check complete');
+      await onSystemsRefresh?.();
+    });
+  }
+
+  return (
+    <section
+      className={`${styles.lifecycle} ${styles[`lifecycleTone${state.tone}`]}`}
+      data-testid="design-system-lifecycle"
+      aria-label="Design system release path"
+    >
+      <div className={styles.lifecycleHead}>
+        <div>
+          <p className={styles.lifecycleEyebrow}>Release path</p>
+          <h3 className={styles.lifecycleTitle}>{state.label}</h3>
+        </div>
+        <span className={styles.lifecycleState}>{status.sync.status.replaceAll('-', ' ')}</span>
+      </div>
+      <p className={styles.lifecyclePromise}>
+        Draft changes stay private to this workspace. New projects keep using the verified published revision until you publish again.
+      </p>
+
+      <ol className={styles.lifecycleStages}>
+        <LifecycleStage
+          index="01"
+          label={ownershipLabel(status)}
+          value={shortDigest(status.sourcePackageDigest)}
+          detail={sourceOwnershipDetail(status)}
+        />
+        <LifecycleStage
+          index="02"
+          label="Draft workspace"
+          value={shortDigest(status.draftPackageDigest)}
+          detail={state.draftDetail}
+        />
+        <LifecycleStage
+          index="03"
+          label="Published revision"
+          value={status.published?.revisionId ?? 'Not published'}
+          detail={status.published
+            ? shortDigest(status.published.publishedPackageDigest)
+            : 'Unavailable to other projects'}
+        />
+      </ol>
+
+      {hasConflict ? (
+        <div className={styles.lifecycleConflicts} role="status">
+          <span className={styles.lifecycleConflictLabel}>Conflicting files</span>
+          <div className={styles.lifecycleConflictList}>
+            {status.sync.conflicts.map((filePath) => <code key={filePath}>{filePath}</code>)}
+          </div>
+        </div>
+      ) : null}
+
+      {error ? <p className={styles.lifecycleError} role="alert">{error}</p> : null}
+
+      {confirm === 'replace' ? (
+        <div className={styles.lifecycleConfirm} role="alert">
+          <div>
+            <strong>Replace conflicting draft files?</strong>
+            <span>A verified backup will be created first. Package bytes replace only the listed conflicts.</span>
+          </div>
+          <div className={styles.lifecycleConfirmActions}>
+            <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
+            <button
+              type="button"
+              className={styles.lifecycleDangerAction}
+              onClick={() => void refresh({ apply: true, replaceConflicts: true }, 'replace')}
+              disabled={Boolean(busy)}
+            >
+              Confirm replacement
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {confirm === 'restore' && latestBackup ? (
+        <div className={styles.lifecycleConfirm} role="alert">
+          <div>
+            <strong>Restore {latestBackup.id}?</strong>
+            <span>Restore replaces the current draft and publication pointer with this verified backup.</span>
+          </div>
+          <div className={styles.lifecycleConfirmActions}>
+            <button type="button" onClick={() => setConfirm(null)}>Cancel</button>
+            <button
+              type="button"
+              className={styles.lifecycleDangerAction}
+              onClick={() => void runAction('restore', async () => {
+                const result = await restoreDesignSystemBackup(designSystemId, latestBackup.id);
+                if (!result) throw new Error('No restore result returned');
+                setStatus(result.status);
+                await loadLifecycle();
+                onActionFeedback('success', `Restored ${latestBackup.id}`);
+                await onSystemsRefresh?.();
+              })}
+              disabled={Boolean(busy)}
+            >
+              Confirm restore
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <div className={styles.lifecycleActions}>
+        <button
+          type="button"
+          className={styles.lifecycleQuietAction}
+          onClick={() => void refresh({ apply: false }, 'check')}
+          disabled={Boolean(busy)}
+        >
+          {busy === 'check' ? 'Checking…' : 'Check updates'}
+        </button>
+        {status.sync.status === 'source-ahead' ? (
+          <button
+            type="button"
+            className={styles.lifecyclePrimaryAction}
+            onClick={() => void refresh({ apply: true }, 'refresh')}
+            disabled={Boolean(busy)}
+          >
+            {busy === 'refresh' ? 'Refreshing…' : 'Refresh draft'}
+          </button>
+        ) : null}
+        {hasConflict ? (
+          <button
+            type="button"
+            className={styles.lifecycleDangerAction}
+            onClick={() => setConfirm('replace')}
+            disabled={Boolean(busy)}
+          >
+            Replace conflicts
+          </button>
+        ) : null}
+        {!publishedIsCurrent && !hasConflict && (status.sync.status === 'clean' || status.sync.status === 'workspace-ahead') ? (
+          <button
+            type="button"
+            className={styles.lifecyclePrimaryAction}
+            onClick={() => void runAction('publish', async () => {
+              const result = await publishDesignSystemDraft(designSystemId);
+              if (!result) throw new Error('No publish result returned');
+              setStatus(result.status);
+              setBackups(await fetchDesignSystemBackups(designSystemId));
+              onActionFeedback('success', `Published ${result.published.revisionId}`);
+              await onSystemsRefresh?.();
+            })}
+            disabled={Boolean(busy)}
+          >
+            {busy === 'publish' ? 'Publishing…' : 'Publish draft'}
+          </button>
+        ) : null}
+        <button
+          type="button"
+          className={styles.lifecycleQuietAction}
+          onClick={() => void runAction('backup', async () => {
+            const backup = await createDesignSystemBackup(designSystemId);
+            if (!backup) throw new Error('No backup result returned');
+            setBackups(await fetchDesignSystemBackups(designSystemId));
+            onActionFeedback('success', `Created ${backup.id}`);
+          })}
+          disabled={Boolean(busy)}
+        >
+          {busy === 'backup' ? 'Backing up…' : 'Create backup'}
+        </button>
+        {latestBackup ? (
+          <button
+            type="button"
+            className={styles.lifecycleQuietAction}
+            aria-label={`Restore ${latestBackup.id}`}
+            onClick={() => setConfirm('restore')}
+            disabled={Boolean(busy)}
+          >
+            Restore latest
+          </button>
+        ) : null}
+      </div>
+      {latestBackup ? (
+        <p className={styles.lifecycleBackup}>
+          Latest verified backup <strong>{latestBackup.id}</strong>
+        </p>
+      ) : null}
+    </section>
+  );
+}
+
+function LifecycleStage({
+  index,
+  label,
+  value,
+  detail,
+}: {
+  index: string;
+  label: string;
+  value: string;
+  detail: string;
+}) {
+  return (
+    <li className={styles.lifecycleStage}>
+      <span className={styles.lifecycleStageIndex}>{index}</span>
+      <span className={styles.lifecycleStageCopy}>
+        <span className={styles.lifecycleStageLabel}>{label}</span>
+        <strong className={styles.lifecycleStageValue}>{value}</strong>
+        <span className={styles.lifecycleStageDetail}>{detail}</span>
+      </span>
+    </li>
+  );
+}
+
+function lifecycleState(
+  status: DesignSystemOperationalStatus['sync']['status'],
+  publishedIsCurrent: boolean,
+) {
+  switch (status) {
+    case 'source-ahead':
+      return { label: 'Package update available', draftDetail: 'Safe refresh available', tone: 'Attention' as const };
+    case 'workspace-ahead':
+      if (publishedIsCurrent) {
+        return {
+          label: 'Published draft differs from package',
+          draftDetail: 'Published revision current',
+          tone: 'Draft' as const,
+        };
+      }
+      return { label: 'Unpublished draft changes', draftDetail: 'Draft differs from package', tone: 'Draft' as const };
+    case 'diverged':
+    case 'untracked-conflict':
+    case 'orphaned-workspace-edit':
+      return { label: 'Draft and package conflict', draftDetail: 'Review exact files below', tone: 'Conflict' as const };
+    case 'clean':
+    default:
+      return {
+        label: 'Draft matches package',
+        draftDetail: publishedIsCurrent ? 'Published revision current' : 'Ready to publish',
+        tone: 'Clean' as const,
+      };
+  }
+}
+
+function ownershipLabel(status: DesignSystemOperationalStatus) {
+  const ownership = status.ownership?.ownership;
+  if (ownership === 'external-local' || ownership === 'external-github') return 'External package';
+  if (ownership === 'brand-owned') return 'Brand package';
+  return 'Open Design package';
+}
+
+function sourceOwnershipDetail(status: DesignSystemOperationalStatus) {
+  const ownership = status.ownership?.ownership;
+  if (ownership === 'external-local' || ownership === 'external-github') return 'Read-only source';
+  if (ownership === 'brand-owned') return 'Brand-owned source';
+  if (ownership === 'built-in') return 'Bundled read-only source';
+  if (ownership === 'daemon-created') return 'Open Design managed source';
+  return status.ownership?.readOnly ? 'Read-only source' : 'Managed source';
+}
+
+function shortDigest(value: string) {
+  return value ? value.slice(0, 12) : 'Unavailable';
 }
 
 function DesignSystemDetailSkeleton({
