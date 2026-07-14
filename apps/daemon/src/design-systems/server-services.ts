@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import type Database from 'better-sqlite3';
 
 import {
@@ -25,11 +25,13 @@ import {
   type DesignTokenContractRebuildPreparation,
 } from './token-contract-rebuild.js';
 import type {
+  DesignSystemEditorEntryIssue,
   DesignSystemRevision,
   DesignSystemRevisionFileChange,
   UserDesignSystemInput,
   UserDesignSystemRevisionInput,
 } from './index.js';
+import { readDesignSystemProjectManifest } from './index.js';
 
 type JsonRecord = Record<string, unknown>;
 type SkillEntry = { id: string } & JsonRecord;
@@ -343,11 +345,35 @@ export function createDesignSystemServerServices({
     const projectId = projectBackedDesignSystemProjectId(id, summary, ownership.draftProjectId);
     if (!projectId) return null;
 
+    const dirId = id.slice('user:'.length);
+    const sourceDir = ownership.ownership === 'external-local'
+      ? ownership.source?.canonicalLocator
+      : path.join(paths.USER_DESIGN_SYSTEMS_DIR, dirId);
+    if (!sourceDir || !path.isAbsolute(sourceDir)) {
+      throw new Error(`design system ${id} has no verified source directory`);
+    }
+    const manifestRead = await readDesignSystemProjectManifest(sourceDir, dirId);
+    let entryFile = manifestRead.manifest?.editor?.entryFile ?? 'DESIGN.md';
+    let entryIssue: DesignSystemEditorEntryIssue | undefined = manifestRead.entryIssue;
+    if (!entryIssue && manifestRead.manifest?.editor) {
+      try {
+        if (!(await stat(path.join(sourceDir, entryFile))).isFile()) throw new Error('not a file');
+      } catch {
+        entryIssue = {
+          code: 'MISSING_EDITOR_ENTRY',
+          message: `The declared editor entry ${entryFile} is missing. Opening DESIGN.md instead.`,
+          fallbackFile: 'DESIGN.md',
+          entryFile,
+        };
+        entryFile = 'DESIGN.md';
+      }
+    }
+
     const now = Date.now();
     const metadata = {
       kind: 'other',
       importedFrom: 'design-system',
-      entryFile: 'DESIGN.md',
+      entryFile,
       sourceFileName: id,
     };
     const existing = projects.getProject(dbHandle, projectId);
@@ -378,13 +404,6 @@ export function createDesignSystemServerServices({
       projectId,
       desiredProject.metadata,
     );
-    const dirId = id.slice('user:'.length);
-    const sourceDir = ownership.ownership === 'external-local'
-      ? ownership.source?.canonicalLocator
-      : path.join(paths.USER_DESIGN_SYSTEMS_DIR, dirId);
-    if (!sourceDir || !path.isAbsolute(sourceDir)) {
-      throw new Error(`design system ${id} has no verified source directory`);
-    }
     return {
       summary,
       registry,
@@ -397,6 +416,7 @@ export function createDesignSystemServerServices({
       sourceDir,
       now,
       metadata,
+      entryIssue,
     };
   }
 
@@ -491,7 +511,12 @@ export function createDesignSystemServerServices({
       context.projectId,
       project.metadata ? { metadata: project.metadata } : {},
     );
-    return { project, files: projectFiles, sync };
+    return {
+      project,
+      files: projectFiles,
+      sync,
+      ...(context.entryIssue ? { entryIssue: context.entryIssue } : {}),
+    };
   }
 
   async function publishUserDesignSystemWorkspaceProject(dbHandle: Database.Database, id: string) {

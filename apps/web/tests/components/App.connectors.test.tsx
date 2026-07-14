@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { App } from '../../src/App';
 import type { AppConfig } from '../../src/types';
+import { navigate } from '../../src/router';
 import {
   fetchDaemonConfig,
   fetchComposioConfigFromDaemon,
@@ -79,6 +80,28 @@ vi.mock('../../src/components/EntryView', () => ({
 
 vi.mock('../../src/components/ProjectView', () => ({
   ProjectView: () => <div>Project view</div>,
+}));
+
+vi.mock('../../src/components/DesignSystemFlow', () => ({
+  DesignSystemCreationFlow: () => null,
+  DesignSystemDetailView: ({
+    onOpenProject,
+  }: {
+    onOpenProject: (
+      projectId: string,
+      fileName?: string,
+      entryIssue?: { message: string },
+    ) => void;
+  }) => (
+    <button
+      type="button"
+      onClick={() => onOpenProject('ds-returning-ai', 'DESIGN.md', {
+        message: 'The declared editor entry is missing. Opening DESIGN.md instead.',
+      })}
+    >
+      Open declared-entry fallback
+    </button>
+  ),
 }));
 
 vi.mock('../../src/components/pet/PetOverlay', () => ({
@@ -200,6 +223,7 @@ const mockedMergeDaemonConfig = vi.mocked(mergeDaemonConfig);
 const mockedSaveConfig = vi.mocked(saveConfig);
 const mockedSyncConfigToDaemon = vi.mocked(syncConfigToDaemon);
 const mockedSyncComposioConfigToDaemon = vi.mocked(syncComposioConfigToDaemon);
+const mockedNavigate = vi.mocked(navigate);
 
 const baseConfig: AppConfig = {
   mode: 'api',
@@ -590,5 +614,43 @@ describe('App connectors settings flows', () => {
         apiKeyTail: '',
       },
     });
+  });
+
+  it('keeps a declared-entry fallback warning visible in the destination toast', async () => {
+    useRouteMock.mockReturnValue({
+      kind: 'design-system-detail',
+      designSystemId: 'user:returning-ai',
+    } as never);
+    mockedListProjects.mockResolvedValue([
+      {
+        id: 'ds-returning-ai',
+        name: 'ReturningAI',
+        skillId: null,
+        designSystemId: 'user:returning-ai',
+        createdAt: 1,
+        updatedAt: 1,
+        metadata: { kind: 'other' },
+      },
+    ]);
+
+    try {
+      render(<App />);
+      await waitFor(() => expect(mockedListProjects).toHaveBeenCalled());
+      fireEvent.click(await screen.findByRole('button', { name: 'Open declared-entry fallback' }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'The declared editor entry is missing. Opening DESIGN.md instead.',
+      );
+      expect(mockedNavigate).toHaveBeenCalledWith({
+        kind: 'project',
+        projectId: 'ds-returning-ai',
+        fileName: 'DESIGN.md',
+      });
+    } finally {
+      useRouteMock.mockReturnValue({
+        kind: 'home' as const,
+        view: 'home' as const,
+      } as never);
+    }
   });
 });

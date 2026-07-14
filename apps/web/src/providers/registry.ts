@@ -623,13 +623,31 @@ export async function fetchDesignSystemFile(
 
 export async function ensureDesignSystemWorkspace(
   id: string,
-): Promise<{ project: Project; files: ProjectFile[] } | null> {
+): Promise<{
+  project: Project;
+  files: ProjectFile[];
+  entryIssue?: {
+    code: 'UNSAFE_EDITOR_ENTRY' | 'INVALID_EDITOR_ENTRY' | 'MISSING_EDITOR_ENTRY';
+    message: string;
+    fallbackFile: 'DESIGN.md';
+    entryFile?: string;
+  };
+} | null> {
   try {
     const resp = await fetch(`/api/design-systems/${encodeURIComponent(id)}/workspace`, {
       method: 'POST',
     });
     if (!resp.ok) return null;
-    return (await resp.json()) as { project: Project; files: ProjectFile[] };
+    return (await resp.json()) as {
+      project: Project;
+      files: ProjectFile[];
+      entryIssue?: {
+        code: 'UNSAFE_EDITOR_ENTRY' | 'INVALID_EDITOR_ENTRY' | 'MISSING_EDITOR_ENTRY';
+        message: string;
+        fallbackFile: 'DESIGN.md';
+        entryFile?: string;
+      };
+    };
   } catch {
     return null;
   }

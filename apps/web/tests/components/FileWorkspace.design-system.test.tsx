@@ -6,7 +6,10 @@ import { createRoot, type Root } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-import { FileWorkspace } from '../../src/components/FileWorkspace';
+import {
+  designSystemSectionEditableFile,
+  FileWorkspace,
+} from '../../src/components/FileWorkspace';
 import type { AgentEvent, DesignSystemSummary, ProjectFile } from '../../src/types';
 
 const registryMocks = vi.hoisted(() => ({
@@ -870,6 +873,22 @@ describe('FileWorkspace design-system project surface', () => {
     });
 
     expect(onUseDesignSystem).toHaveBeenCalledWith('user:acme', 'Acme Design System');
+  });
+
+  it('keeps a Components card Edit target on its selected preview', () => {
+    const selectedPreview = workspaceFile('preview/components.html');
+    const entryFile = workspaceFile('ui_kits/app/index.html');
+
+    expect(designSystemSectionEditableFile(
+      {
+        title: 'Components',
+        subtitle: 'Applied UI kit example',
+        category: 'Components',
+        files: [entryFile.name, selectedPreview.name],
+      },
+      selectedPreview,
+      new Map([[entryFile.name, entryFile], [selectedPreview.name, selectedPreview]]),
+    )).toBe(selectedPreview);
   });
 
   it('offers a Connect GitHub action that routes to Connectors when repo evidence is missing', async () => {

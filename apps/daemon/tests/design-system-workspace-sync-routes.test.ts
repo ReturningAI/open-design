@@ -311,6 +311,79 @@ describe('design-system draft and published snapshot routes', () => {
     expect(error.error?.code).toBe('DESIGN_SYSTEM_NOT_PUBLISHED');
   });
 
+  it('uses the manifest editor entry and makes invalid declarations visibly fall back to DESIGN.md', async () => {
+    const dataDir = process.env.OD_DATA_DIR;
+    if (!dataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Declared editor entry ${randomUUID()}`,
+        status: 'draft',
+        body: '# Declared editor entry\n',
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const created = (await createResp.json()) as { designSystem: { id: string } };
+    const id = created.designSystem.id;
+    const slug = id.slice('user:'.length);
+    const sourceDir = path.join(dataDir, 'design-systems', slug);
+    const manifestPath = path.join(sourceDir, 'manifest.json');
+    const entryFile = 'ui_kits/app/index.html';
+    await mkdir(path.join(sourceDir, 'ui_kits', 'app'), { recursive: true });
+    await writeFile(path.join(sourceDir, entryFile), '<!doctype html><title>Studio</title>', 'utf8');
+
+    const writeManifest = async (editorEntry: string) => {
+      await writeFile(manifestPath, `${JSON.stringify({
+        schemaVersion: 'od-design-system-project/v1',
+        id: slug,
+        name: 'Declared editor entry',
+        category: 'Custom',
+        files: { design: 'DESIGN.md', tokens: 'tokens.css' },
+        editor: { entryFile: editorEntry },
+      }, null, 2)}\n`, 'utf8');
+    };
+
+    await writeManifest(entryFile);
+    const declaredResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/workspace`,
+      { method: 'POST' },
+    );
+    expect(declaredResp.status).toBe(201);
+    const declared = (await declaredResp.json()) as {
+      project: { metadata: { entryFile?: string } };
+      entryIssue?: unknown;
+    };
+    expect(declared.project.metadata.entryFile).toBe(entryFile);
+    expect(declared.entryIssue).toBeUndefined();
+
+    await writeManifest('../outside.html');
+    const unsafeResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/workspace`,
+      { method: 'POST' },
+    );
+    expect(unsafeResp.status).toBe(201);
+    await expect(unsafeResp.json()).resolves.toMatchObject({
+      project: { metadata: { entryFile: 'DESIGN.md' } },
+      entryIssue: { code: 'UNSAFE_EDITOR_ENTRY', fallbackFile: 'DESIGN.md' },
+    });
+
+    await writeManifest('ui_kits/app/missing.html');
+    const missingResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/workspace`,
+      { method: 'POST' },
+    );
+    expect(missingResp.status).toBe(201);
+    await expect(missingResp.json()).resolves.toMatchObject({
+      project: { metadata: { entryFile: 'DESIGN.md' } },
+      entryIssue: {
+        code: 'MISSING_EDITOR_ENTRY',
+        entryFile: 'ui_kits/app/missing.html',
+        fallbackFile: 'DESIGN.md',
+      },
+    });
+  });
+
   it('auto-migrates a legacy external-local symlink before creating its draft workspace', async () => {
     const dataDir = process.env.OD_DATA_DIR;
     if (!dataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');

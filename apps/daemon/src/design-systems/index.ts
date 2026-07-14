@@ -136,7 +136,7 @@ export type DesignSystemRevisionFileChange = {
 
 type ColorToken = { name: string; value: string };
 type SwatchRow = { values: string[]; filledAllSlots: boolean };
-type DesignSystemProjectManifest = {
+export type DesignSystemProjectManifest = {
   schemaVersion: 'od-design-system-project/v1';
   id: string;
   name: string;
@@ -177,12 +177,27 @@ type DesignSystemProjectManifest = {
     report?: string;
     snippets?: string;
   };
+  editor?: {
+    entryFile: string;
+  };
   importMode?: 'normalized' | 'hybrid' | 'verbatim';
   craft?: {
     applies?: string[];
     suggested?: string[];
     exemptions?: string[];
   };
+};
+
+export type DesignSystemEditorEntryIssue = {
+  code: 'UNSAFE_EDITOR_ENTRY' | 'INVALID_EDITOR_ENTRY' | 'MISSING_EDITOR_ENTRY';
+  message: string;
+  fallbackFile: 'DESIGN.md';
+  entryFile?: string;
+};
+
+export type DesignSystemProjectManifestRead = {
+  manifest: DesignSystemProjectManifest | null;
+  entryIssue?: DesignSystemEditorEntryIssue;
 };
 
 export type DesignSystemProvenance = {
@@ -3491,21 +3506,62 @@ async function readProjectManifest(
   brandRoot: string,
   expectedId: string,
 ): Promise<DesignSystemProjectManifest | null> {
+  return (await readDesignSystemProjectManifest(brandRoot, expectedId)).manifest;
+}
+
+export async function readDesignSystemProjectManifest(
+  brandRoot: string,
+  expectedId: string,
+): Promise<DesignSystemProjectManifestRead> {
   let raw: string | undefined;
   try {
     raw = await readFileOptional(path.join(brandRoot, 'manifest.json'));
   } catch {
-    return null;
+    return { manifest: null };
   }
-  if (raw === undefined) return null;
+  if (raw === undefined) return { manifest: null };
 
   try {
     const parsed = JSON.parse(raw) as unknown;
-    if (!isProjectManifest(parsed, expectedId)) return null;
-    return parsed;
+    const entryIssue = readDesignSystemManifestEditorIssue(parsed);
+    if (!isProjectManifest(parsed, expectedId)) return {
+      manifest: null,
+      ...(entryIssue ? { entryIssue } : {}),
+    };
+    return { manifest: parsed };
   } catch {
-    return null;
+    return { manifest: null };
   }
+}
+
+function readDesignSystemManifestEditorIssue(value: unknown): DesignSystemEditorEntryIssue | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const editor = (value as Record<string, unknown>).editor;
+  if (editor === undefined) return undefined;
+  if (typeof editor !== 'object' || editor === null || Array.isArray(editor)) {
+    return {
+      code: 'INVALID_EDITOR_ENTRY',
+      message: 'The declared editor entry is invalid. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+    };
+  }
+  const entryFile = (editor as Record<string, unknown>).entryFile;
+  if (typeof entryFile !== 'string') {
+    return {
+      code: 'INVALID_EDITOR_ENTRY',
+      message: 'The declared editor entry is invalid. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+    };
+  }
+  if (!isSafeManifestPath(entryFile)) {
+    return {
+      code: 'UNSAFE_EDITOR_ENTRY',
+      message: 'The declared editor entry is unsafe. Opening DESIGN.md instead.',
+      fallbackFile: 'DESIGN.md',
+      entryFile,
+    };
+  }
+  return undefined;
 }
 
 function isProjectManifest(value: unknown, expectedId: string): value is DesignSystemProjectManifest {
@@ -3516,6 +3572,17 @@ function isProjectManifest(value: unknown, expectedId: string): value is DesignS
   if (typeof record.name !== 'string' || record.name.trim().length === 0) return false;
   if (typeof record.category !== 'string' || record.category.trim().length === 0) return false;
   if (record.description !== undefined && typeof record.description !== 'string') return false;
+  const editor = record.editor;
+  if (
+    editor !== undefined
+    && (
+      typeof editor !== 'object'
+      || editor === null
+      || Array.isArray(editor)
+      || typeof (editor as Record<string, unknown>).entryFile !== 'string'
+      || !isSafeManifestPath((editor as Record<string, unknown>).entryFile as string)
+    )
+  ) return false;
 
   const files = record.files;
   if (typeof files !== 'object' || files === null || Array.isArray(files)) return false;

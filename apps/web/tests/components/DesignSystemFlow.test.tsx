@@ -2603,7 +2603,7 @@ describe('DesignSystemDetailView', () => {
     expect(screen.queryByText('Opening the design system workspace...')).toBeNull();
   });
 
-  it('opens the existing project fallback when workspace creation returns null', async () => {
+  it('opens the declared workspace editor entry even when an older preview tab is saved', async () => {
     const system: DesignSystemDetail = {
       id: 'user:acme-design-system',
       title: 'Acme Design System',
@@ -2627,12 +2627,13 @@ describe('DesignSystemDetailView', () => {
       metadata: {
         kind: 'other',
         importedFrom: 'design-system',
-        entryFile: 'DESIGN.md',
+        entryFile: 'ui_kits/app/index.html',
         sourceFileName: system.id,
       },
     };
     const files: ProjectFile[] = [
-      { name: 'DESIGN.md', size: 42, mtime: 1, kind: 'text', mime: 'text/markdown' },
+      { name: 'preview/older.html', size: 42, mtime: 1, kind: 'html', mime: 'text/html' },
+      { name: 'ui_kits/app/index.html', size: 42, mtime: 1, kind: 'html', mime: 'text/html' },
     ];
     const config: AppConfig = {
       mode: 'daemon',
@@ -2648,9 +2649,7 @@ describe('DesignSystemDetailView', () => {
     const onProjectsRefresh = vi.fn();
 
     mocks.fetchDesignSystem.mockResolvedValue(system);
-    mocks.ensureDesignSystemWorkspace.mockResolvedValue(null);
-    mocks.getProject.mockResolvedValue(project);
-    mocks.fetchProjectFiles.mockResolvedValue(files);
+    mocks.ensureDesignSystemWorkspace.mockResolvedValue({ project, files });
     mocks.listConversations.mockResolvedValue([
       { id: 'conv-design-system', projectId: project.id, title: 'Design system', createdAt: 1, updatedAt: 1 },
     ]);
@@ -2669,10 +2668,10 @@ describe('DesignSystemDetailView', () => {
     );
 
     await waitFor(() => expect(mocks.ensureDesignSystemWorkspace).toHaveBeenCalledWith(system.id));
-    await waitFor(() => expect(mocks.getProject).toHaveBeenCalledWith(project.id));
-    expect(mocks.fetchProjectFiles).toHaveBeenCalledWith(project.id);
+    expect(mocks.getProject).not.toHaveBeenCalled();
+    expect(mocks.fetchProjectFiles).not.toHaveBeenCalled();
     expect(onProjectsRefresh).toHaveBeenCalledTimes(1);
-    expect(onOpenProject).toHaveBeenCalledWith(project.id);
+    expect(onOpenProject).toHaveBeenCalledWith(project.id, 'ui_kits/app/index.html');
     expect(screen.queryByText('Could not open the design system workspace.')).toBeNull();
   });
 
