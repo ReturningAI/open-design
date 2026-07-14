@@ -639,7 +639,11 @@ function excludePackagePath(relativePath: string, name: string): boolean {
   if (name === '.DS_Store' || isEditorTemporaryName(name)) return true;
   if (segments.length === 1 && name === 'metadata.json') return true;
   if (segments[0] === 'revisions') return true;
-  if (segments[0] === '.file-versions' || segments[0] === '.live-artifacts') return true;
+  if (
+    segments[0] === '.file-versions'
+    || segments[0] === '.live-artifacts'
+    || segments[0] === '.od-skills'
+  ) return true;
   return false;
 }
 

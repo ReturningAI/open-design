@@ -87,6 +87,49 @@ describe('verified design-system publication', () => {
     expect(unchanged?.manifest.promptContextDigest).toBe(published.promptContextDigest);
   });
 
+  it('excludes daemon-managed skills while preserving genuine workspace files', async () => {
+    const setup = await fixture('od-published-internal-files-');
+    roots.push(setup.root);
+    await mkdir(path.join(setup.workspaceDir, '.od-skills', 'returning-designer-copilot'), {
+      recursive: true,
+    });
+    await writeFile(
+      path.join(setup.workspaceDir, '.od-skills', 'returning-designer-copilot', 'SKILL.md'),
+      '# Daemon-managed skill\n',
+    );
+    await writeFile(path.join(setup.workspaceDir, 'user-note.txt'), 'Keep this workspace file.\n');
+
+    const published = await publishDesignSystemDraft({
+      runtimeDataDir: setup.runtimeDataDir,
+      designSystemId: DESIGN_SYSTEM_ID,
+      workspaceDir: setup.workspaceDir,
+      title: 'Published Fixture',
+      project: { id: 'ds-published-fixture' },
+      registry: { id: DESIGN_SYSTEM_ID, status: 'draft' },
+      syncPlan: { status: 'workspace-ahead', conflicts: [] },
+      revisionId: 'revision-internal-files',
+    });
+
+    expect(published.files.map((entry) => entry.path)).toContain('user-note.txt');
+    expect(published.files.map((entry) => entry.path)).not.toContain(
+      '.od-skills/returning-designer-copilot/SKILL.md',
+    );
+    await expect(
+      readFile(path.join(published.packageRoot, 'user-note.txt'), 'utf8'),
+    ).resolves.toBe('Keep this workspace file.\n');
+    await expect(
+      readFile(
+        path.join(
+          published.packageRoot,
+          '.od-skills',
+          'returning-designer-copilot',
+          'SKILL.md',
+        ),
+        'utf8',
+      ),
+    ).rejects.toMatchObject({ code: 'ENOENT' });
+  });
+
   it('rejects a non-DESIGN asset mutation even when the pointer still says published', async () => {
     const setup = await fixture('od-published-corrupt-');
     roots.push(setup.root);
