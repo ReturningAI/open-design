@@ -5,6 +5,7 @@ import type { Express, Response } from 'express';
 import {
   defaultScenarioPluginIdForProjectMetadata,
   type ChatSessionMode,
+  type DesignSystemPublication,
   type PluginManifest,
   type ProjectFile,
   type ProjectFileTextPreviewResponse,
@@ -58,6 +59,30 @@ import { registerProjectConversationRoutes } from './conversations.js';
 import { cancelRunsOwnedBy } from './cancel-owned-runs.js';
 
 export interface RegisterProjectRoutesDeps extends RouteDeps<'db' | 'design' | 'http' | 'paths' | 'projectStore' | 'projectFiles' | 'conversations' | 'templates' | 'status' | 'events' | 'ids' | 'telemetry' | 'appConfig' | 'agents' | 'validation'> {}
+
+function sameDesignSystemPublication(
+  left: unknown,
+  right: DesignSystemPublication | null | undefined,
+): boolean {
+  if (!left || typeof left !== 'object' || Array.isArray(left) || !right) return false;
+  const candidate = left as Partial<DesignSystemPublication>;
+  return candidate.designSystemId === right.designSystemId
+    && candidate.revisionId === right.revisionId
+    && candidate.publishedPackageDigest === right.publishedPackageDigest
+    && candidate.promptContextDigest === right.promptContextDigest;
+}
+
+function stampDesignSystemPublication(
+  metadata: unknown,
+  publication: DesignSystemPublication | null,
+): Record<string, unknown> | null {
+  const next = metadata && typeof metadata === 'object' && !Array.isArray(metadata)
+    ? { ...(metadata as Record<string, unknown>) }
+    : {};
+  if (publication) next.designSystemPublication = publication;
+  else delete next.designSystemPublication;
+  return Object.keys(next).length > 0 ? next : null;
+}
 
 function sendDesignSystemBusy(
   res: Response,
@@ -1582,7 +1607,7 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
         && (metadata as { intent?: unknown }).intent === 'web-clone'
         && typeof pendingPrompt === 'string'
         && /https?:\/\/\S+/i.test(pendingPrompt);
-      const projectMetadata =
+      let projectMetadata =
         metadata && typeof metadata === 'object'
           ? {
               ...metadata,
@@ -1622,6 +1647,10 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
                   projectLocationId: selectedLocationId,
                 }
               : null;
+      projectMetadata = stampDesignSystemPublication(
+        projectMetadata,
+        designSystemValidation.publication,
+      );
       const now = Date.now();
       let project;
       try {
@@ -2030,6 +2059,8 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
   app.patch('/api/projects/:id', async (req, res) => {
     try {
       const patch = req.body || {};
+      const existingProject = getProject(db, req.params.id);
+      const existingPublication = existingProject?.metadata?.designSystemPublication;
       // baseDir / folder-import state is privileged: it's set only by the
       // import endpoint and otherwise immutable. Two failure modes to
       // guard against here:
@@ -2150,7 +2181,11 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
       if (typeof patch.customInstructions === 'string' && patch.customInstructions.length > 5000) {
         return sendApiError(res, 400, 'BAD_REQUEST', 'customInstructions exceeds 5 000 character limit');
       }
-      if (Object.prototype.hasOwnProperty.call(patch, 'designSystemId')) {
+      const changesDesignSystem = Object.prototype.hasOwnProperty.call(
+        patch,
+        'designSystemId',
+      );
+      if (changesDesignSystem) {
         const designSystemValidation = await validateProjectDesignSystemId(patch.designSystemId);
         if (!designSystemValidation.ok) {
           return sendApiError(
@@ -2161,6 +2196,42 @@ export function registerProjectRoutes(app: Express, ctx: RegisterProjectRoutesDe
           );
         }
         patch.designSystemId = designSystemValidation.id;
+        patch.metadata = stampDesignSystemPublication(
+          patch.metadata !== undefined ? patch.metadata : existingProject?.metadata,
+          designSystemValidation.publication,
+        );
+      } else if (existingPublication !== undefined) {
+        if (patch.metadata === null) {
+          return sendApiError(
+            res,
+            400,
+            'BAD_REQUEST',
+            'metadata cannot clear the project publication pin',
+          );
+        }
+        if (patch.metadata && typeof patch.metadata === 'object') {
+          if (
+            Object.prototype.hasOwnProperty.call(
+              patch.metadata,
+              'designSystemPublication',
+            )
+            && !sameDesignSystemPublication(
+              patch.metadata.designSystemPublication,
+              existingPublication,
+            )
+          ) {
+            return sendApiError(
+              res,
+              400,
+              'BAD_REQUEST',
+              'project publication pin is server-owned',
+            );
+          }
+          patch.metadata = {
+            ...patch.metadata,
+            designSystemPublication: existingPublication,
+          };
+        }
       }
       if (Object.prototype.hasOwnProperty.call(patch, 'skillId')) {
         const skillValidation = await validateProjectSkillId(patch.skillId);

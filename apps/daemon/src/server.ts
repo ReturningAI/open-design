@@ -2121,6 +2121,7 @@ export async function startServer({
     },
     projects: {
       getProject,
+      listProjects,
       insertProject,
       updateProject,
       readProjectFile,
@@ -2151,6 +2152,7 @@ export async function startServer({
     prepareUserDesignTokenContractRebuild,
     publishUserDesignSystemWorkspaceProject,
     resolveUserPublishedSnapshot,
+    resolveUserPublishedRevisionSnapshot,
     restoreUserDesignSystemBackup,
     updateUserDesignSystemDraft,
     updateUserDesignSystemWorkspaceRevisionStatus,
@@ -3497,6 +3499,27 @@ export async function startServer({
     projectFiles: projectFileDeps,
   });
 
+  const isDesignSystemPublication = (value) => value
+    && typeof value === 'object'
+    && !Array.isArray(value)
+    && typeof value.designSystemId === 'string'
+    && value.designSystemId.startsWith('user:')
+    && typeof value.revisionId === 'string'
+    && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u.test(value.revisionId)
+    && value.revisionId !== '.'
+    && value.revisionId !== '..'
+    && typeof value.publishedPackageDigest === 'string'
+    && /^[a-f0-9]{64}$/u.test(value.publishedPackageDigest)
+    && typeof value.promptContextDigest === 'string'
+    && /^[a-f0-9]{64}$/u.test(value.promptContextDigest);
+
+  const designSystemPublicationFromManifest = (manifest) => ({
+    designSystemId: manifest.designSystemId,
+    revisionId: manifest.revisionId,
+    publishedPackageDigest: manifest.publishedPackageDigest,
+    promptContextDigest: manifest.promptContextDigest,
+  });
+
   const composeDaemonSystemPrompt = async ({
     agentId,
     projectId,
@@ -3816,6 +3839,27 @@ export async function startServer({
     let designSystemCraftExemptions = [];
     let activeDesignSystemId = null;
     let designSystemDigest = null;
+    let designSystemPublication = null;
+    const storedPublication = project?.metadata?.designSystemPublication;
+    let projectPublication = null;
+    if (project && project?.metadata?.importedFrom !== 'design-system') {
+      if (storedPublication !== undefined) {
+        if (!isDesignSystemPublication(storedPublication)) {
+          throw new Error('project design-system publication pin is invalid');
+        }
+        projectPublication = storedPublication;
+        if (projectPublication.designSystemId !== project.designSystemId) {
+          throw new Error('project publication pin design-system mismatch');
+        }
+      }
+      if (
+        typeof project.designSystemId === 'string'
+        && project.designSystemId.startsWith('user:')
+        && !projectPublication
+      ) {
+        throw new Error('project design-system publication pin is required');
+      }
+    }
     if (effectiveDesignSystemId) {
       const systems = await listAllDesignSystems();
       const summary = systems.find((s) => s.id === effectiveDesignSystemId);
@@ -3842,9 +3886,38 @@ export async function startServer({
                 workspaceRoot,
               );
             })()
-          : await resolveUserPublishedSnapshot(db, effectiveDesignSystemId).then(
-              (snapshot) => snapshot?.prompt ?? null,
-            );
+          : project
+            ? await (async () => {
+                if (!projectPublication) {
+                  throw new Error('project design-system publication pin is required');
+                }
+                if (projectPublication.designSystemId !== effectiveDesignSystemId) {
+                  throw new Error('project publication pin design-system mismatch');
+                }
+                const snapshot = await resolveUserPublishedRevisionSnapshot(
+                  effectiveDesignSystemId,
+                  projectPublication.revisionId,
+                );
+                if (
+                  snapshot.manifest.publishedPackageDigest
+                    !== projectPublication.publishedPackageDigest
+                  || snapshot.manifest.promptContextDigest
+                    !== projectPublication.promptContextDigest
+                ) {
+                  throw new Error('project publication pin digest mismatch');
+                }
+                designSystemPublication = projectPublication;
+                return snapshot.prompt;
+              })()
+            : await resolveUserPublishedSnapshot(db, effectiveDesignSystemId).then(
+                (snapshot) => {
+                  if (!snapshot) return null;
+                  designSystemPublication = designSystemPublicationFromManifest(
+                    snapshot.manifest,
+                  );
+                  return snapshot.prompt;
+                },
+              );
         if (selected) {
           designSystemTitle = selected.title;
           designSystemBody = selected.body;
@@ -4117,6 +4190,7 @@ export async function startServer({
         requestedId: effectiveDesignSystemId,
         source: activeDesignSystemId ? designSystemSelection.source : 'none',
         digest: designSystemDigest,
+        publication: designSystemPublication,
       },
       promptTelemetryParts: {
         skillPrompt: skillBody ?? '',
@@ -4602,6 +4676,7 @@ export async function startServer({
     run.designSystemRequestedId = designSystemSelection?.requestedId ?? null;
     run.designSystemSelectionSource = designSystemSelection?.source ?? 'none';
     run.designSystemDigest = designSystemSelection?.digest ?? null;
+    run.designSystemPublication = designSystemSelection?.publication ?? null;
 
     // Make skill side files reachable through three layers, in order of
     // preference. The skill preamble emitted by `withSkillRootPreamble()`

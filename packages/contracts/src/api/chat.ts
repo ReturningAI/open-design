@@ -14,6 +14,7 @@ import type { MediaExecutionPolicy } from './media.js';
 import type { AppliedPluginSnapshot } from '../plugins/apply.js';
 import type { McpAuthMode, McpServerConfig, McpTransport } from './mcp';
 import type { TrackingRuntimeType } from '../analytics/public-params.js';
+import type { DesignSystemPublication } from './projects.js';
 import type {
   TrackingRunFailureCategory,
   TrackingRunFailureDetail,
@@ -451,6 +452,8 @@ export interface ChatRunStatusResponse {
   designSystemSelectionSource?: 'request' | 'plugin' | 'project' | 'app-default' | 'none' | null;
   /** sha256 digest of the injected DESIGN.md/tokens/component context. */
   designSystemDigest?: string | null;
+  /** Immutable user-design-system publication actually consumed by this run. */
+  designSystemPublication?: DesignSystemPublication | null;
   appliedPluginSnapshotId?: string | null;
   pluginId?: string | null;
   status: ChatRunStatus;

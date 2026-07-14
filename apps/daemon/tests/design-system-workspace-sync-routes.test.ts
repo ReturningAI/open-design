@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -217,6 +218,150 @@ describe('design-system draft and published snapshot routes', () => {
     expect((await fetch(
       `${baseUrl}/api/design-systems/${encodeURIComponent(id)}/files?view=published`,
     )).status).toBe(409);
+  });
+
+  it('backfills only unpinned legacy consumers with A before publishing B', async () => {
+    const dataDir = process.env.OD_DATA_DIR;
+    if (!dataDir) throw new Error('OD_DATA_DIR is required for daemon route tests');
+    const createResp = await fetch(`${baseUrl}/api/design-systems`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title: `Backfill pin ${randomUUID()}`,
+        status: 'draft',
+        body: '# Backfill revision A\n',
+        artifactMode: 'agent-managed',
+      }),
+    });
+    expect(createResp.status).toBe(201);
+    const designSystemId = (
+      (await createResp.json()) as { designSystem: { id: string } }
+    ).designSystem.id;
+    const refreshResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/refresh`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ apply: true }),
+      },
+    );
+    expect(refreshResp.status).toBe(200);
+    const draftProjectId = (
+      (await refreshResp.json()) as { workspace: { project: { id: string } } }
+    ).workspace.project.id;
+    const publishAResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/publish`,
+      { method: 'POST' },
+    );
+    expect(publishAResp.status).toBe(201);
+    const publicationA = (
+      (await publishAResp.json()) as {
+        published: {
+          revisionId: string;
+          publishedPackageDigest: string;
+          promptContextDigest: string;
+        };
+      }
+    ).published;
+    const expectedA = {
+      designSystemId,
+      revisionId: publicationA.revisionId,
+      publishedPackageDigest: publicationA.publishedPackageDigest,
+      promptContextDigest: publicationA.promptContextDigest,
+    };
+
+    const pinnedProjectId = `backfill-pinned-${randomUUID()}`;
+    const legacyProjectId = `backfill-legacy-${randomUUID()}`;
+    let pinnedUpdatedAt = 0;
+    for (const projectId of [pinnedProjectId, legacyProjectId]) {
+      const projectResp = await fetch(`${baseUrl}/api/projects`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: projectId,
+          name: projectId,
+          designSystemId,
+          metadata: { kind: 'prototype' },
+        }),
+      });
+      expect(projectResp.status).toBe(200);
+      const createdProject = (await projectResp.json()) as {
+        project: { updatedAt: number };
+      };
+      if (projectId === pinnedProjectId) pinnedUpdatedAt = createdProject.project.updatedAt;
+    }
+
+    const db = new Database(path.join(dataDir, 'app.sqlite'));
+    try {
+      db.prepare('UPDATE projects SET metadata_json = ? WHERE id = ?').run(
+        JSON.stringify({ kind: 'prototype' }),
+        legacyProjectId,
+      );
+    } finally {
+      db.close();
+    }
+
+    const editResp = await fetch(`${baseUrl}/api/projects/${draftProjectId}/files`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'DESIGN.md', content: '# Backfill revision B\n' }),
+    });
+    expect(editResp.status).toBe(200);
+    const publishBResp = await fetch(
+      `${baseUrl}/api/design-systems/${encodeURIComponent(designSystemId)}/publish`,
+      { method: 'POST' },
+    );
+    expect(publishBResp.status).toBe(201);
+    const publicationB = (
+      (await publishBResp.json()) as {
+        published: {
+          revisionId: string;
+          publishedPackageDigest: string;
+          promptContextDigest: string;
+        };
+      }
+    ).published;
+    expect(publicationB.revisionId).not.toBe(publicationA.revisionId);
+
+    for (const projectId of [pinnedProjectId, legacyProjectId]) {
+      const detailResp = await fetch(`${baseUrl}/api/projects/${projectId}`);
+      expect(detailResp.status).toBe(200);
+      const detail = (await detailResp.json()) as {
+        project: {
+          updatedAt: number;
+          metadata?: { designSystemPublication?: typeof expectedA };
+        };
+      };
+      expect(detail.project.metadata?.designSystemPublication).toEqual(expectedA);
+      if (projectId === pinnedProjectId) {
+        expect(detail.project.updatedAt).toBe(pinnedUpdatedAt);
+      }
+    }
+
+    const laterProjectResp = await fetch(`${baseUrl}/api/projects`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: `backfill-later-${randomUUID()}`,
+        name: 'Later project',
+        designSystemId,
+        metadata: { kind: 'prototype' },
+      }),
+    });
+    expect(laterProjectResp.status).toBe(200);
+    const laterProject = (await laterProjectResp.json()) as {
+      project: {
+        metadata?: {
+          designSystemPublication?: { designSystemId: string } & typeof publicationB;
+        };
+      };
+    };
+    expect(laterProject.project.metadata?.designSystemPublication).toEqual({
+      designSystemId,
+      revisionId: publicationB.revisionId,
+      publishedPackageDigest: publicationB.publishedPackageDigest,
+      promptContextDigest: publicationB.promptContextDigest,
+    });
   });
 
   it('keeps the legacy PATCH publish contract on the draft and backs up unpublish', async () => {

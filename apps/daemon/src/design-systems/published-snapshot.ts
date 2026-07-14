@@ -86,7 +86,10 @@ export class PublishedDesignSystemError extends Error {
 }
 
 type SyncPlanInput = { status: string; conflicts: string[] };
-type PublishTestHooks = { beforePointerSwap?: () => void | Promise<void> };
+type BeforePublishedPointerSwap = (
+  previousSnapshot: ResolvedPublishedDesignSystemSnapshot | null,
+) => void | Promise<void>;
+type PublishTestHooks = { beforePointerSwap?: BeforePublishedPointerSwap };
 type MigrationTestHooks = { beforeCapture?: () => void | Promise<void> };
 
 export async function publishDesignSystemDraft(input: {
@@ -99,6 +102,7 @@ export async function publishDesignSystemDraft(input: {
   syncPlan: SyncPlanInput;
   revisionId?: string;
   now?: Date;
+  beforePointerSwap?: BeforePublishedPointerSwap;
   testHooks?: PublishTestHooks;
 }) {
   if (input.syncPlan.conflicts.length > 0) {
@@ -136,6 +140,7 @@ export async function publishDesignSystemDraft(input: {
       status: 'published',
       ...(input.revisionId ? { revisionId: input.revisionId } : {}),
       ...(input.now ? { now: input.now } : {}),
+      ...(input.beforePointerSwap ? { beforePointerSwap: input.beforePointerSwap } : {}),
       ...(input.testHooks ? { testHooks: input.testHooks } : {}),
     });
     return { ...captured.manifest, packageRoot: captured.packageRoot, backupId: backup.id };
@@ -224,6 +229,31 @@ export async function resolvePublishedDesignSystemSnapshot(input: {
       throw new Error('published pointer digest mismatch');
     }
     return resolved;
+  } catch (error) {
+    throw invalidSnapshot(input.designSystemId, error);
+  }
+}
+
+export async function resolvePublishedDesignSystemRevisionSnapshot(input: {
+  runtimeDataDir: string;
+  designSystemId: string;
+  revisionId: string;
+}): Promise<ResolvedPublishedDesignSystemSnapshot> {
+  try {
+    userDirId(input.designSystemId);
+    if (!isSafeRevisionId(input.revisionId)) {
+      throw new Error('invalid published revision id');
+    }
+    const revisionDir = path.join(
+      designSystemStateDir(input.runtimeDataDir, input.designSystemId),
+      'published',
+      input.revisionId,
+    );
+    return await verifySnapshotDirectory(
+      revisionDir,
+      input.designSystemId,
+      input.revisionId,
+    );
   } catch (error) {
     throw invalidSnapshot(input.designSystemId, error);
   }
@@ -347,6 +377,7 @@ async function captureSnapshot(input: {
   revisionId?: string;
   designOverride?: Buffer;
   now?: Date;
+  beforePointerSwap?: BeforePublishedPointerSwap;
   testHooks?: PublishTestHooks;
 }): Promise<ResolvedPublishedDesignSystemSnapshot> {
   const revisionId = input.revisionId ?? defaultRevisionId(input.now ?? new Date());
@@ -365,6 +396,12 @@ async function captureSnapshot(input: {
   } catch (error) {
     if (!isNodeError(error, 'ENOENT')) throw error;
   }
+  const previousSnapshot = previousPointer
+    ? await resolvePublishedDesignSystemSnapshot({
+        runtimeDataDir: input.runtimeDataDir,
+        designSystemId: input.designSystemId,
+      })
+    : null;
   let promoted = false;
   try {
     if (await pathExists(revisionDir)) throw new Error(`published revision already exists: ${revisionId}`);
@@ -397,7 +434,8 @@ async function captureSnapshot(input: {
     };
     await writeJsonDurable(path.join(stagingDir, 'manifest.json'), manifest);
     await verifySnapshotDirectory(stagingDir, input.designSystemId, revisionId);
-    await input.testHooks?.beforePointerSwap?.();
+    await input.beforePointerSwap?.(previousSnapshot);
+    await input.testHooks?.beforePointerSwap?.(previousSnapshot);
     await mkdir(publishedDir, { recursive: true });
     await rename(stagingDir, revisionDir);
     promoted = true;

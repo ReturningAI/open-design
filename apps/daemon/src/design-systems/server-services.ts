@@ -2,11 +2,14 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, stat, writeFile } from 'node:fs/promises';
 import type Database from 'better-sqlite3';
+import type { DesignSystemPublication } from '@open-design/contracts';
 
 import {
   migrateLegacyPublishedDesignSystem,
   publishDesignSystemDraft,
+  resolvePublishedDesignSystemRevisionSnapshot,
   resolvePublishedDesignSystemSnapshot,
+  type ResolvedPublishedDesignSystemSnapshot,
   unpublishDesignSystemSnapshot,
 } from './published-snapshot.js';
 import {
@@ -50,13 +53,17 @@ type DesignSystemStaticFile = {
   updatedAt: string;
 } & JsonRecord;
 
+type ProjectMetadata = JsonRecord & {
+  designSystemPublication?: DesignSystemPublication;
+};
+
 type ProjectRecord = {
   id: string;
   name?: string;
   skillId?: string | null;
   designSystemId?: string | null;
   pendingPrompt?: string | null;
-  metadata?: JsonRecord;
+  metadata?: ProjectMetadata;
   createdAt?: number;
   updatedAt?: number;
 } & JsonRecord;
@@ -67,7 +74,7 @@ type ProjectInsert = {
   skillId?: string | null;
   designSystemId?: string | null;
   pendingPrompt?: string | null;
-  metadata?: JsonRecord;
+  metadata?: ProjectMetadata;
   createdAt: number;
   updatedAt: number;
 };
@@ -82,6 +89,17 @@ type DesignSystemListOptions = {
   isEditable?: boolean;
   defaultStatus?: string;
 };
+
+function designSystemPublicationFromSnapshot(
+  snapshot: ResolvedPublishedDesignSystemSnapshot,
+): DesignSystemPublication {
+  return {
+    designSystemId: snapshot.manifest.designSystemId,
+    revisionId: snapshot.manifest.revisionId,
+    publishedPackageDigest: snapshot.manifest.publishedPackageDigest,
+    promptContextDigest: snapshot.manifest.promptContextDigest,
+  };
+}
 
 export function createDesignSystemServerServices({
   db,
@@ -117,6 +135,7 @@ export function createDesignSystemServerServices({
   };
   projects: {
     getProject: (db: Database.Database, id: string) => ProjectRecord | null | undefined;
+    listProjects: (db: Database.Database) => ProjectRecord[];
     insertProject: (db: Database.Database, project: ProjectInsert) => ProjectRecord | null | undefined;
     updateProject: (db: Database.Database, id: string, patch: ProjectPatch) => ProjectRecord | null | undefined;
     readProjectFile: (projectsDir: string, projectId: string, filePath: string, metadata?: JsonRecord) => Promise<{ buffer: Buffer }>;
@@ -253,7 +272,9 @@ export function createDesignSystemServerServices({
   }
 
   async function validateProjectDesignSystemId(id: unknown) {
-    if (id === undefined || id === null || id === '') return { ok: true, id: null };
+    if (id === undefined || id === null || id === '') {
+      return { ok: true, id: null, publication: null };
+    }
     if (typeof id !== 'string') {
       return {
         ok: false,
@@ -272,7 +293,13 @@ export function createDesignSystemServerServices({
     }
     if (summary.source === 'user') {
       const snapshot = await resolveUserPublishedSnapshot(db, id);
-      if (snapshot) return { ok: true, id };
+      if (snapshot) {
+        return {
+          ok: true,
+          id,
+          publication: designSystemPublicationFromSnapshot(snapshot),
+        };
+      }
     }
     if (!isProjectUsableDesignSystem(summary)) {
       return {
@@ -281,7 +308,7 @@ export function createDesignSystemServerServices({
         message: 'draft design systems cannot be used by projects',
       };
     }
-    return { ok: true, id };
+    return { ok: true, id, publication: null };
   }
 
   async function validateProjectSkillId(id: unknown) {
@@ -537,6 +564,24 @@ export function createDesignSystemServerServices({
       project: context.existing,
       registry: context.registry,
       syncPlan,
+      beforePointerSwap: (previousSnapshot) => {
+        if (!previousSnapshot) return;
+        const publication = designSystemPublicationFromSnapshot(previousSnapshot);
+        const backfill = dbHandle.transaction(() => {
+          for (const project of projects.listProjects(dbHandle)) {
+            if (project.designSystemId !== id) continue;
+            if (project.metadata?.importedFrom === 'design-system') continue;
+            if (project.metadata?.designSystemPublication !== undefined) continue;
+            projects.updateProject(dbHandle, project.id, {
+              metadata: {
+                ...(project.metadata ?? {}),
+                designSystemPublication: publication,
+              },
+            });
+          }
+        });
+        backfill();
+      },
     });
     const { packageRoot: _packageRoot, ...published } = publishedResult;
     return { published, sync: syncPlan };
@@ -848,6 +893,14 @@ export function createDesignSystemServerServices({
     });
   }
 
+  async function resolveUserPublishedRevisionSnapshot(id: string, revisionId: string) {
+    return resolvePublishedDesignSystemRevisionSnapshot({
+      runtimeDataDir: paths.RUNTIME_DATA_DIR,
+      designSystemId: id,
+      revisionId,
+    });
+  }
+
   async function readDesignSystemWorkspaceTextFile(
     dbHandle: Database.Database,
     summary: DesignSystemSummary | null | undefined,
@@ -913,6 +966,7 @@ export function createDesignSystemServerServices({
     publishUserDesignSystemWorkspaceProject,
     prepareUserDesignTokenContractRebuild,
     resolveUserPublishedSnapshot,
+    resolveUserPublishedRevisionSnapshot,
     restoreUserDesignSystemBackup,
     updateUserDesignSystemDraft,
     updateUserDesignSystemWorkspaceRevisionStatus,
