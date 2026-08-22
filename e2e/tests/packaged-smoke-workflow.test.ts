@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
@@ -20,6 +21,7 @@ const autofixWorkflowPath = join(workspaceRoot, ".github", "workflows", "autofix
 const reportWorkflowPath = join(workspaceRoot, ".github", "workflows", "report.atom.yml");
 const bakePluginPreviewsWorkflowPath = join(workspaceRoot, ".github", "workflows", "bake-plugin-previews.yml");
 const bakePluginPreviewsPrWorkflowPath = join(workspaceRoot, ".github", "workflows", "bake-plugin-previews-pr.yml");
+const critiqueConformanceWorkflowPath = join(workspaceRoot, ".github", "workflows", "critique-conformance.yml");
 const dockerImageWorkflowPath = join(workspaceRoot, ".github", "workflows", "docker-image.yml");
 const backportAutomergeWorkflowPath = join(workspaceRoot, ".github", "workflows", "backport-automerge.yml");
 const bakePreviewsAutomergeWorkflowPath = join(
@@ -286,6 +288,14 @@ process.exit(1);
 }
 
 describe("packaged smoke workflow", () => {
+  it("[P1] keeps the critique conformance entrypoint present", async () => {
+    const workflow = await readFile(critiqueConformanceWorkflowPath, "utf8");
+    const entrypoint = workflow.match(/node --import tsx ([^\s]+\.ts)/)?.[1];
+
+    expect(entrypoint).toBeDefined();
+    expect(existsSync(join(workspaceRoot, entrypoint ?? ""))).toBe(true);
+  });
+
   it("[P2] keeps packaged smoke outside the main CI gate", async () => {
     const workflow = await readFile(ciWorkflowPath, "utf8");
     expect(workflow).not.toContain("packaged_smoke_");
